@@ -23,15 +23,20 @@
 
 ---
 
-## Download
+## Download & Install
 
-Grab the latest pre-built binary directly from [**GitHub Releases**](https://github.com/k4z-1337/Rustop/releases/latest):
+Grab the latest native installer or portable binary directly from [**GitHub Releases**](https://github.com/k4z-1337/Rustop/releases/latest):
 
-| Platform | File |
-|---|---|
-| **Windows (x64)** | `rustop-windows-x86_64.exe` (standalone) or `rustop-windows-x86_64.zip` |
-| **Linux (x64)** | `rustop-linux-x86_64.tar.gz` |
-| **macOS (Apple Silicon)** | `rustop-macos-arm64.tar.gz` |
+| Platform | Native Installer (Recommended) | Portable |
+|---|---|---|
+| **Windows (x64)** | `rustop-windows-x86_64-setup.exe` *(Setup Wizard, Start Menu, optional `.rdp` association & PATH)* | `rustop-windows-x86_64.exe` / `.zip` |
+| **macOS (Apple Silicon)** | `rustop-macos-arm64.dmg` *(Drag `Rustop.app` to Applications)* | `rustop-macos-arm64.tar.gz` |
+| **Linux (x64)** | `rustop-linux-x86_64.deb` *(`sudo apt install ./rustop-linux-x86_64.deb`)* | `rustop-linux-x86_64.tar.gz` |
+
+**Quick Windows PowerShell Install (no admin required):**
+```powershell
+irm https://raw.githubusercontent.com/k4z-1337/Rustop/main/installer/windows/install.ps1 | iex
+```
 
 ---
 

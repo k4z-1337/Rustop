@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Rustop
+GenericName=Remote Desktop Connection
+Comment=Fast, modern, pure-Rust Remote Desktop (RDP) client
+Exec=rustop %f
+Icon=rustop
+Terminal=false
+Categories=Network;RemoteAccess;
+MimeType=application/x-rdp;
+Keywords=rdp;remote;desktop;mstsc;windows;
+StartupWMClass=Rustop

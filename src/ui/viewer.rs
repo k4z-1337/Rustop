@@ -438,7 +438,7 @@ fn render_status_overlay(
 ) {
     egui::Area::new(ui.make_persistent_id("rustop_session_overlay"))
         .fixed_pos(panel_rect.center() - Vec2::new(200.0, 95.0))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .show(ui.ctx(), |ui| {
             Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(24, 28, 36, 244))

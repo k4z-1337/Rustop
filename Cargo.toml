@@ -1,6 +1,6 @@
 [package]
 name = "rustop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Rustop — Fast, modern, cross-platform Remote Desktop (RDP) client with classic mstsc.exe parity"
@@ -60,6 +60,7 @@ ironrdp-cliprdr-native = "0.10.0"
 # Cross-platform GPU-accelerated native GUI (Windows / Linux / macOS)
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
+    "clipboard",
     "default_fonts",
     "system_fonts",
     "wayland",
@@ -101,6 +102,9 @@ whoami = "2.1"
 ironrdp-rdpdr-native = "0.10.0"
 ironrdp-daemon = "0.2.0"
 windows = { version = "0.62", features = ["Win32_System_Ole", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 async-trait = "0.1"

@@ -198,6 +198,9 @@ where
         if let Some(val) = strip_prefix_ci(&arg, "/v:") {
             out.push("--host".to_owned());
             out.push(val.to_owned());
+        } else if let Some(val) = strip_prefix_ci(&arg, "/u:") {
+            out.push("--user".to_owned());
+            out.push(val.to_owned());
         } else if let Some(val) = strip_prefix_ci(&arg, "/w:") {
             out.push("--width".to_owned());
             out.push(val.to_owned());

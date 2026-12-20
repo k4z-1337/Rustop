@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.1.0)"
+        description: "Release tag name (e.g. v0.1.1)"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.1"
 
 permissions:
   contents: write
@@ -19,7 +19,7 @@ env:
 
 jobs:
   build:
-    name: Build Release (${{ matrix.label }})
+    name: Build Release & Installers (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
@@ -41,12 +41,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Determine clean semver version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "semver=${TAG#v}" >> "$GITHUB_OUTPUT"
+
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            cmake pkg-config \
+            cmake pkg-config dpkg-dev \
             libasound2-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libgtk-3-dev \
@@ -67,7 +79,7 @@ jobs:
       - name: Build optimized release binary
         run: cargo build --release --locked
 
-      - name: Package Windows release assets
+      - name: Package Windows Setup Installer (.exe), Portable .exe, and .zip
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -78,23 +90,100 @@ jobs:
           Copy-Item target/release/rustop.exe "dist/${{ matrix.asset_prefix }}.exe"
           Compress-Archive -Path dist/stage/* -DestinationPath "dist/${{ matrix.asset_prefix }}.zip" -Force
 
-      - name: Package Unix release archive
-        if: runner.os != 'Windows'
+          # Build native Inno Setup Windows Installer wizard (ISCC is preinstalled on windows-latest)
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.semver }}" "installer\windows\rustop.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Linux .deb Installer and .tar.gz
+        if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist/stage
           cp target/release/rustop dist/stage/rustop
           chmod +x dist/stage/rustop
           cp README.md LICENSE-MIT dist/stage/
           tar -czf "dist/${{ matrix.asset_prefix }}.tar.gz" -C dist/stage .
 
+          # Build native Debian/Ubuntu .deb package
+          DEB_ROOT="dist/deb_pkg"
+          mkdir -p "${DEB_ROOT}/DEBIAN" \
+                   "${DEB_ROOT}/usr/bin" \
+                   "${DEB_ROOT}/usr/share/applications" \
+                   "${DEB_ROOT}/usr/share/icons/hicolor/128x128/apps"
+          install -m 0755 target/release/rustop "${DEB_ROOT}/usr/bin/rustop"
+          install -m 0644 installer/linux/rustop.desktop "${DEB_ROOT}/usr/share/applications/rustop.desktop"
+          install -m 0644 assets/rustop_icon.png "${DEB_ROOT}/usr/share/icons/hicolor/128x128/apps/rustop.png"
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: rustop
+          Version: ${{ steps.ver.outputs.semver }}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Rustop Contributors <https://github.com/k4z-1337/Rustop>
+          Description: Fast, modern pure-Rust Remote Desktop (RDP) client
+           Cross-platform Remote Desktop client with classic Windows mstsc.exe
+           1:1 parity, saved profiles, OS keyring security, and GPU rendering.
+          EOF
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "dist/${{ matrix.asset_prefix }}.deb"
+
+      - name: Package macOS .dmg App Bundle Installer and .tar.gz
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          cp target/release/rustop dist/stage/rustop
+          chmod +x dist/stage/rustop
+          cp README.md LICENSE-MIT dist/stage/
+          tar -czf "dist/${{ matrix.asset_prefix }}.tar.gz" -C dist/stage .
+
+          # Build native macOS Rustop.app bundle + .icns + drag-to-Applications .dmg
+          APP_DIR="dist/dmg_stage/Rustop.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          cp target/release/rustop "${APP_DIR}/Contents/MacOS/rustop"
+          chmod +x "${APP_DIR}/Contents/MacOS/rustop"
+          sed "s/0\.1\.1/${{ steps.ver.outputs.semver }}/g" installer/macos/Info.plist > "${APP_DIR}/Contents/Info.plist"
+
+          ICONSET="dist/Rustop.iconset"
+          mkdir -p "${ICONSET}"
+          for sz in 16 32 64 128 256; do
+            sips -z $sz $sz assets/rustop_icon.png --out "${ICONSET}/tmp_${sz}.png" >/dev/null
+          done
+          cp "${ICONSET}/tmp_16.png"  "${ICONSET}/icon_16x16.png"
+          cp "${ICONSET}/tmp_32.png"  "${ICONSET}/icon_16x16@2x.png"
+          cp "${ICONSET}/tmp_32.png"  "${ICONSET}/icon_32x32.png"
+          cp "${ICONSET}/tmp_64.png"  "${ICONSET}/icon_32x32@2x.png"
+          cp "${ICONSET}/tmp_128.png" "${ICONSET}/icon_128x128.png"
+          cp "${ICONSET}/tmp_256.png" "${ICONSET}/icon_128x128@2x.png"
+          cp "${ICONSET}/tmp_256.png" "${ICONSET}/icon_256x256.png"
+          rm -f "${ICONSET}"/tmp_*.png
+          iconutil -c icns "${ICONSET}" -o "${APP_DIR}/Contents/Resources/Rustop.icns"
+
+          ln -s /Applications "dist/dmg_stage/Applications"
+          hdiutil create \
+            -volname "Rustop ${{ steps.ver.outputs.semver }}" \
+            -srcfolder "dist/dmg_stage" \
+            -ov -format UDZO \
+            "dist/${{ matrix.asset_prefix }}.dmg"
+
       - name: Upload packaged release assets
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.asset_prefix }}
           path: |
-            dist/*.zip
             dist/*.exe
+            dist/*.zip
+            dist/*.deb
+            dist/*.dmg
             dist/*.tar.gz
           if-no-files-found: error
 
@@ -120,7 +209,7 @@ jobs:
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
           else
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "name=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create GitHub Release
@@ -130,13 +219,18 @@ jobs:
           name: "Rustop ${{ steps.tag.outputs.name }}"
           generate_release_notes: true
           body: |
-            ## Downloads
+            ## Downloads & Native Installers
 
-            | Platform | Download |
-            |---|---|
-            | **Windows (x64)** | `rustop-windows-x86_64.exe` (portable) or `rustop-windows-x86_64.zip` |
-            | **Linux (x64)** | `rustop-linux-x86_64.tar.gz` |
-            | **macOS (Apple Silicon)** | `rustop-macos-arm64.tar.gz` |
+            | Platform | Installer (Recommended) | Portable |
+            |---|---|---|
+            | **Windows (x64)** | `rustop-windows-x86_64-setup.exe` *(Wizard + Start Menu + `.rdp` + PATH)* | `rustop-windows-x86_64.exe` / `.zip` |
+            | **macOS (Apple Silicon)** | `rustop-macos-arm64.dmg` *(Drag `Rustop.app` to Applications)* | `rustop-macos-arm64.tar.gz` |
+            | **Linux (Debian / Ubuntu x64)** | `rustop-linux-x86_64.deb` *(`sudo apt install ./rustop-linux-x86_64.deb`)* | `rustop-linux-x86_64.tar.gz` |
 
-            Verify downloads against `SHA256SUMS.txt`.
+            ### Quick Windows PowerShell Install
+            ```powershell
+            irm https://raw.githubusercontent.com/k4z-1337/Rustop/main/installer/windows/install.ps1 | iex
+            ```
+
+            Verify integrity against `SHA256SUMS.txt`.
           files: release-assets/*

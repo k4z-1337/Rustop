@@ -279,6 +279,12 @@ pub fn build_ironrdp_config(
         MajorPlatformType::UNIX
     };
 
+    // IronRDP negotiates 16-bit or 32-bit color depth on the wire (upgrade 15->16 and 24->32 cleanly).
+    let negotiated_color_depth = match profile.display.color_depth.bits() {
+        15 | 16 => 16,
+        _ => 32,
+    };
+
     let mut builder = ConfigBuilder::new()
         .with_destination(Destination::from_parts(host.clone(), port))
         .with_username(effective_username.clone())
@@ -290,7 +296,7 @@ pub fn build_ironrdp_config(
         .with_desktop_width(width)
         .with_desktop_height(height)
         .with_desktop_scale_factor(profile.display.scale_factor.clamp(100, 500))
-        .with_color_depth(profile.display.color_depth.bits())
+        .with_color_depth(negotiated_color_depth)
         .with_connection_type(map_connection_type(profile.experience.connection_speed))
         .with_performance_flags(build_performance_flags(profile))
         .with_graphics_pipeline(profile.experience.enable_gfx)
@@ -494,6 +500,30 @@ pub fn build_ironrdp_config(
     builder
         .build()
         .context("failed to build IronRDP client configuration")
+}
+
+/// Classifies CredSSP/NTLM/Kerberos authentication errors into friendly classic `mstsc.exe`
+/// messages so the UI can immediately re-prompt for credentials.
+pub fn classify_auth_failure(raw_error: &str) -> Option<String> {
+    let lower = raw_error.to_ascii_lowercase();
+    if lower.contains("status_logon_failure") || lower.contains("0xc000006d") {
+        Some(
+            "Your credentials did not work. Check your username and password and try again."
+                .to_owned(),
+        )
+    } else if lower.contains("status_wrong_password") || lower.contains("0xc000006a") {
+        Some("The password is incorrect. Please try again.".to_owned())
+    } else if lower.contains("status_account_locked_out") || lower.contains("0xc0000234") {
+        Some("Your account is locked out on the remote computer.".to_owned())
+    } else if lower.contains("status_password_expired") || lower.contains("0xc0000071") {
+        Some("Your password has expired and must be changed on the remote computer.".to_owned())
+    } else if lower.contains("status_account_disabled") || lower.contains("0xc0000072") {
+        Some("This account is currently disabled on the remote computer.".to_owned())
+    } else if lower.contains("status_account_restriction") || lower.contains("0xc000006e") {
+        Some("Account restriction prevented logon (e.g. blank password or user not in Remote Desktop Users).".to_owned())
+    } else {
+        None
+    }
 }
 
 /// Live handle to an active or connecting RDP session managed inside a Rustop tab.

@@ -199,7 +199,7 @@ impl LauncherState {
     }
 
     /// Draws the modern Windows 11 Fluent header banner using our generated artwork & monitor icon.
-    fn render_header_banner(&mut self, ui: &mut egui::Ui, dark: bool) {
+    pub(crate) fn render_header_banner(&mut self, ui: &mut egui::Ui, dark: bool) {
         if self.icon_tex.is_none() {
             self.icon_tex = crate::assets::load_icon_texture(ui.ctx());
         }

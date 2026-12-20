@@ -485,13 +485,21 @@ impl GeneralSettings {
     }
 
     /// Splits `DOMAIN\user` if `domain` is empty and username uses backslash notation.
+    /// Treats leading `.\user` as a local machine account (empty domain), matching `mstsc.exe`.
     pub fn resolved_user_domain(&self) -> (String, Option<String>) {
         let raw_user = self.username.trim();
         let raw_domain = self.domain.trim();
         if !raw_domain.is_empty() {
-            return (raw_user.to_owned(), Some(raw_domain.to_owned()));
+            let user_only = raw_user
+                .split_once('\\')
+                .map_or(raw_user, |(_, u)| u)
+                .to_owned();
+            return (user_only, Some(raw_domain.to_owned()));
         }
         if let Some((dom, usr)) = raw_user.split_once('\\') {
+            if dom == "." || dom.is_empty() {
+                return (usr.to_owned(), None);
+            }
             return (usr.to_owned(), Some(dom.to_owned()));
         }
         (raw_user.to_owned(), None)
@@ -971,6 +979,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(g2.resolved_user_domain(), ("alice@corp.local".into(), None));
+
+        let g3 = GeneralSettings {
+            username: ".\\Administrator".into(),
+            domain: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(g3.resolved_user_domain(), ("Administrator".into(), None));
     }
 
     #[test]

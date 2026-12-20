@@ -4,7 +4,7 @@ pub mod viewer;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use egui::{Align, Color32, Frame, Layout, RichText, Stroke, Vec2, ViewportCommand};
+use egui::{Align, Color32, Frame, Layout, Margin, RichText, Stroke, Vec2, ViewportCommand};
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -15,10 +15,14 @@ use crate::profile::{ConnectionProfile, ProfileStore, ThemePreference};
 use crate::rdp_file::{export_rdp_file, import_rdp_file};
 use crate::session::{
     ActiveSession, CertTrustDecision, CertTrustPrompt, SessionCredentials, SessionState,
+    classify_auth_failure,
 };
 use crate::ui::launcher::{COMPACT_SIZE, EXPANDED_SIZE, LauncherAction, LauncherState};
 use crate::ui::viewer::{ViewerAction, show_session_viewer};
 use crate::wol::{probe_tcp_latency, send_wake_on_lan};
+
+const CRED_PROMPT_SIZE: [f32; 2] = [476.0, 325.0];
+const CERT_PROMPT_SIZE: [f32; 2] = [476.0, 395.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
@@ -32,18 +36,25 @@ struct PendingCredentialPrompt {
     domain: String,
     password: String,
     gateway_password: String,
+    show_password: bool,
     save_to_keyring: bool,
     needs_gateway_password: bool,
+    error_message: Option<String>,
+    focus_password_once: bool,
 }
 
-/// Top-level Rustop GUI application hosting the classic mstsc-style Launcher,
-/// GPU-accelerated multi-session RDP tabs, and security dialogs.
+/// Top-level Rustop GUI application hosting the 1:1 classic mstsc-style Launcher,
+/// compact in-window Credential / Connecting / Certificate flow, and GPU-accelerated RDP sessions.
 pub struct RustopApp {
     rt: tokio::runtime::Runtime,
     store: ProfileStore,
     trusted_certs: Arc<Mutex<TrustedCertStore>>,
     launcher: LauncherState,
+    /// Established sessions displayed in the full remote desktop viewer.
     sessions: Vec<ActiveSession>,
+    /// In-flight connection still performing TLS/CredSSP handshake inside the compact mstsc window
+    /// (window does NOT resize to a giant black canvas until `SessionState::Connected` arrives!).
+    connecting_session: Option<ActiveSession>,
     active_view: ActiveView,
     is_fullscreen: bool,
     show_diagnostics: bool,
@@ -51,11 +62,14 @@ pub struct RustopApp {
     show_help_modal: bool,
     public_mode: bool,
 
-    // Interactive security & credential dialogs
+    // Interactive security & credential steps
     cert_prompt_tx: std::sync::mpsc::Sender<CertTrustPrompt>,
     cert_prompt_rx: std::sync::mpsc::Receiver<CertTrustPrompt>,
     active_cert_prompt: Option<CertTrustPrompt>,
     pending_cred_prompt: Option<PendingCredentialPrompt>,
+
+    // Tracks last requested compact size so we only emit ViewportCommand::InnerSize on state transitions
+    last_compact_size: Option<[f32; 2]>,
 
     // Async TCP ping result channel
     ping_tx: std::sync::mpsc::Sender<(bool, String)>,
@@ -79,7 +93,6 @@ impl RustopApp {
         let mut launcher = LauncherState::default();
         let mut startup_auto_connect = cli.should_auto_connect();
 
-        // Resolve initial profile from CLI: --profile > .rdp file > first saved profile / blank
         if let Some(prof_query) = &cli.profile {
             if let Some(found) = store.find_by_name_or_host(prof_query) {
                 launcher.draft = found.clone();
@@ -103,10 +116,8 @@ impl RustopApp {
             launcher.draft = first.clone();
         }
 
-        // Apply CLI overrides (classic mstsc /v:, /f, /w:, /h:, /admin, etc.)
         cli.apply_to_profile(&mut launcher.draft);
 
-        // Preload saved password from native OS Keyring if present
         if !cli.public_mode {
             load_keyring_passwords_into_launcher(&mut launcher);
         }
@@ -120,6 +131,7 @@ impl RustopApp {
             trusted_certs,
             launcher,
             sessions: Vec::new(),
+            connecting_session: None,
             active_view: ActiveView::Launcher,
             is_fullscreen: false,
             show_diagnostics: false,
@@ -130,20 +142,32 @@ impl RustopApp {
             cert_prompt_rx,
             active_cert_prompt: None,
             pending_cred_prompt: None,
+            last_compact_size: Some(COMPACT_SIZE),
             ping_tx,
             ping_rx,
             startup_auto_connect,
         })
     }
 
-    fn sync_launcher_window_size(&self, ctx: &egui::Context) {
-        if self.sessions.is_empty() && !self.is_fullscreen {
-            let sz = if self.launcher.show_options {
-                EXPANDED_SIZE
-            } else {
-                COMPACT_SIZE
-            };
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(sz[0], sz[1])));
+    fn ensure_compact_size(&mut self, ctx: &egui::Context, target: [f32; 2]) {
+        if self.sessions.is_empty() && !self.is_fullscreen && self.last_compact_size != Some(target)
+        {
+            self.last_compact_size = Some(target);
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(target[0], target[1])));
+        }
+    }
+
+    fn desired_launcher_size(&self) -> [f32; 2] {
+        if self.active_cert_prompt.is_some() {
+            CERT_PROMPT_SIZE
+        } else if self.pending_cred_prompt.is_some() {
+            CRED_PROMPT_SIZE
+        } else if self.connecting_session.is_some() {
+            COMPACT_SIZE
+        } else if self.launcher.show_options {
+            EXPANDED_SIZE
+        } else {
+            COMPACT_SIZE
         }
     }
 
@@ -153,6 +177,7 @@ impl RustopApp {
         profile: ConnectionProfile,
         rdp_password: String,
         gateway_password: String,
+        error_message: Option<String>,
     ) {
         let (host, _) = profile.general.resolved_host_port();
         if host.is_empty() {
@@ -166,24 +191,35 @@ impl RustopApp {
             && !profile.advanced.gateway.use_same_credentials
             && gateway_password.is_empty();
 
-        // Prompt interactively if `/prompt` is enabled or NLA requires credentials that aren't filled yet
-        if profile.general.always_prompt_credentials
-            || (profile.advanced.enable_nla && rdp_password.is_empty())
+        // Classic mstsc.exe flow: prompt cleanly in the compact window whenever credentials are missing or failed
+        if error_message.is_some()
+            || profile.general.always_prompt_credentials
+            || (profile.advanced.enable_nla
+                && (rdp_password.is_empty() || profile.general.username.trim().is_empty()))
             || needs_gw_pw
         {
+            let focus_password = !profile.general.username.trim().is_empty();
             self.pending_cred_prompt = Some(PendingCredentialPrompt {
                 username: profile.general.username.clone(),
                 domain: profile.general.domain.clone(),
-                password: rdp_password,
+                password: if error_message.is_some() {
+                    String::new()
+                } else {
+                    rdp_password
+                },
                 gateway_password,
+                show_password: false,
                 save_to_keyring: profile.general.save_credentials && !self.public_mode,
                 needs_gateway_password: needs_gw_pw,
+                error_message,
+                focus_password_once: focus_password,
                 profile,
             });
+            self.ensure_compact_size(ctx, CRED_PROMPT_SIZE);
             return;
         }
 
-        self.spawn_session(
+        self.start_connecting_session(
             ctx,
             profile,
             SessionCredentials {
@@ -193,20 +229,23 @@ impl RustopApp {
         );
     }
 
-    fn spawn_session(
+    /// Starts the background RDP handshake while keeping the compact mstsc window open.
+    /// The window only expands to the full remote desktop once `SessionState::Connected` succeeds.
+    fn start_connecting_session(
         &mut self,
         ctx: &egui::Context,
         profile: ConnectionProfile,
         creds: SessionCredentials,
     ) {
+        if let Some(mut old) = self.connecting_session.take() {
+            old.disconnect();
+        }
         if !self.public_mode {
             self.store
                 .mark_connected(profile.id, &profile.general.computer);
             let _ = self.store.save_default();
         }
 
-        let wants_fullscreen = profile.display.fullscreen;
-        let (w, h) = profile.display.sanitized_dimensions();
         let ctx_clone = ctx.clone();
         let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             ctx_clone.request_repaint();
@@ -221,27 +260,98 @@ impl RustopApp {
             repaint_cb,
         ) {
             Ok(session) => {
-                let sid = session.id;
-                let title = session.title.clone();
-                info!(%sid, %title, "Started Rustop RDP session");
-                self.sessions.push(session);
-                self.active_view = ActiveView::Session(sid);
+                info!(sid = %session.id, title = %session.title, "Starting RDP handshake in compact window");
+                self.connecting_session = Some(session);
                 self.launcher.status_banner = None;
-                ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — Rustop")));
-                if wants_fullscreen {
-                    self.is_fullscreen = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-                } else {
-                    let win_w = f32::from(w).clamp(800.0, 1366.0);
-                    let win_h = (f32::from(h) + 34.0).clamp(540.0, 820.0);
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(win_w, win_h)));
-                }
+                self.ensure_compact_size(ctx, COMPACT_SIZE);
             }
             Err(err) => {
                 error!(%err, "Failed to start RDP session");
                 self.launcher.status_banner = Some((false, format!("Connection error: {err:#}")));
             }
         }
+    }
+
+    /// Polls `connecting_session`: promotes to full desktop viewer on Connected,
+    /// re-prompts credentials on Logon Failure, or returns cleanly to Launcher on error.
+    fn poll_connecting_session(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.connecting_session.as_ref().map(|s| {
+            s.shared
+                .lock()
+                .map(|st| st.state.clone())
+                .unwrap_or(SessionState::Connecting)
+        }) else {
+            return;
+        };
+
+        match state {
+            SessionState::Connected => {
+                if let Some(session) = self.connecting_session.take() {
+                    let sid = session.id;
+                    let title = session.title.clone();
+                    let wants_fullscreen = session.profile.display.fullscreen;
+                    let (w, h) = session.profile.display.sanitized_dimensions();
+
+                    info!(%sid, %title, "RDP connected — opening remote desktop viewport");
+                    self.sessions.push(session);
+                    self.active_view = ActiveView::Session(sid);
+                    self.last_compact_size = None;
+                    ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — Rustop")));
+                    if wants_fullscreen {
+                        self.is_fullscreen = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                    } else {
+                        let win_w = f32::from(w).clamp(800.0, 1366.0);
+                        let win_h = (f32::from(h) + 34.0).clamp(540.0, 820.0);
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(win_w, win_h)));
+                    }
+                }
+            }
+            SessionState::Failed(err_msg) | SessionState::Disconnected(err_msg) => {
+                if let Some(mut failed) = self.connecting_session.take() {
+                    let profile = failed.profile.clone();
+                    failed.disconnect();
+
+                    // Dismiss any stale cert prompt belonging to this aborted connection
+                    if self
+                        .active_cert_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.session_id == failed.id)
+                    {
+                        self.active_cert_prompt = None;
+                    }
+
+                    // 1:1 mstsc.exe behavior: wrong username/password immediately re-opens credential prompt!
+                    if let Some(friendly_auth_msg) = classify_auth_failure(&err_msg) {
+                        self.initiate_connect(
+                            ctx,
+                            profile,
+                            String::new(),
+                            self.launcher.gateway_password_input.clone(),
+                            Some(friendly_auth_msg),
+                        );
+                    } else {
+                        self.launcher.status_banner = Some((false, err_msg));
+                        let sz = self.desired_launcher_size();
+                        self.ensure_compact_size(ctx, sz);
+                    }
+                }
+            }
+            SessionState::Connecting
+            | SessionState::Authenticating
+            | SessionState::Reconnecting { .. } => {}
+        }
+    }
+
+    fn cancel_connecting_session(&mut self, ctx: &egui::Context) {
+        if let Some(prompt) = self.active_cert_prompt.take() {
+            let _ = prompt.responder.send(CertTrustDecision::Reject);
+        }
+        if let Some(mut session) = self.connecting_session.take() {
+            session.disconnect();
+        }
+        let sz = self.desired_launcher_size();
+        self.ensure_compact_size(ctx, sz);
     }
 
     fn close_session(&mut self, ctx: &egui::Context, sid: Uuid) {
@@ -260,7 +370,8 @@ impl RustopApp {
                     self.is_fullscreen = false;
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                 }
-                self.sync_launcher_window_size(ctx);
+                let sz = self.desired_launcher_size();
+                self.ensure_compact_size(ctx, sz);
             }
         }
     }
@@ -326,7 +437,7 @@ impl RustopApp {
                     if profile.general.save_credentials && !self.public_mode && !gw_pw.is_empty() {
                         let _ = CredentialStore::set_gateway_password(profile.id, &gw_pw);
                     }
-                    self.initiate_connect(ctx, profile, pw, gw_pw);
+                    self.initiate_connect(ctx, profile, pw, gw_pw, None);
                 }
                 LauncherAction::SaveProfile => self.save_current_profile(false),
                 LauncherAction::SaveProfileAs => self.save_current_profile(true),
@@ -470,13 +581,396 @@ impl RustopApp {
                     self.show_trusted_certs_modal = true;
                 }
                 LauncherAction::ToggleOptions(_) => {
-                    self.sync_launcher_window_size(ctx);
+                    let sz = self.desired_launcher_size();
+                    self.ensure_compact_size(ctx, sz);
                 }
             }
         }
     }
 
-    /// Only shown when 1+ active sessions exist (keeps the standalone Launcher 100% clean like mstsc.exe!).
+    /// Renders the clean in-window 1:1 mstsc Certificate Trust step (NEVER overlaps "Connecting...").
+    fn render_compact_cert_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(prompt) = self.active_cert_prompt.take() else {
+            return;
+        };
+        let dark = ui.visuals().dark_mode;
+        let panel_bg = if dark {
+            Color32::from_rgb(28, 30, 36)
+        } else {
+            Color32::from_rgb(240, 240, 240)
+        };
+        let mut decision: Option<CertTrustDecision> = None;
+        let mitm_changed = prompt.previous_fingerprint.is_some();
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(panel_bg).inner_margin(Margin::ZERO))
+            .show(ui, |ui| {
+                self.launcher.render_header_banner(ui, dark);
+
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        if mitm_changed {
+                            Frame::new()
+                                .fill(Color32::from_rgb(165, 35, 35))
+                                .corner_radius(4.0)
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "WARNING: The server certificate changed since your last connection!",
+                                        )
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                    );
+                                });
+                            ui.add_space(8.0);
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "The identity of the remote computer cannot be verified. Do you want to connect anyway?",
+                                )
+                                .strong()
+                                .size(13.0),
+                            );
+                            ui.add_space(8.0);
+                        }
+
+                        let card_bg = if dark {
+                            Color32::from_rgb(36, 39, 48)
+                        } else {
+                            Color32::WHITE
+                        };
+                        let border = if dark {
+                            Color32::from_rgb(66, 72, 86)
+                        } else {
+                            Color32::from_rgb(206, 212, 222)
+                        };
+                        Frame::new()
+                            .fill(card_bg)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(4.0)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::Grid::new("compact_cert_grid")
+                                    .num_columns(2)
+                                    .spacing([10.0, 5.0])
+                                    .min_col_width(72.0)
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Computer:").strong());
+                                        ui.monospace(&prompt.info.endpoint);
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Subject:").strong());
+                                        ui.label(&prompt.info.subject);
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Issuer:").strong());
+                                        ui.label(&prompt.info.issuer);
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("Valid:").strong());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} → {}",
+                                                prompt.info.not_before, prompt.info.not_after
+                                            ))
+                                            .small(),
+                                        );
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("SHA-256:").strong());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&prompt.info.fingerprint_sha256)
+                                                    .monospace()
+                                                    .size(10.5),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.end_row();
+                                    });
+                            });
+
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized([74.0, 26.0], egui::Button::new("No"))
+                                .clicked()
+                                || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                decision = Some(CertTrustDecision::Reject);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let trust_btn = egui::Button::new("Trust Always")
+                                    .stroke(Stroke::new(1.5, Color32::from_rgb(0, 120, 215)))
+                                    .min_size(Vec2::new(98.0, 26.0));
+                                if ui.add(trust_btn).clicked() {
+                                    decision = Some(CertTrustDecision::TrustAlways);
+                                }
+                                if ui
+                                    .add_sized([90.0, 26.0], egui::Button::new("Yes (Once)"))
+                                    .clicked()
+                                {
+                                    decision = Some(CertTrustDecision::TrustOnce);
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if let Some(dec) = decision {
+            let _ = prompt.responder.send(dec);
+            if dec == CertTrustDecision::Reject {
+                self.cancel_connecting_session(ctx);
+            } else {
+                self.ensure_compact_size(ctx, COMPACT_SIZE);
+            }
+        } else {
+            self.active_cert_prompt = Some(prompt);
+        }
+    }
+
+    /// Renders the clean in-window 1:1 mstsc Windows Security "Enter your credentials" view
+    /// right inside the compact window (full Ctrl+C/V support, zero clipping, no giant black screen).
+    fn render_compact_credential_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(mut cred_prompt) = self.pending_cred_prompt.take() else {
+            return;
+        };
+        let dark = ui.visuals().dark_mode;
+        let panel_bg = if dark {
+            Color32::from_rgb(28, 30, 36)
+        } else {
+            Color32::from_rgb(240, 240, 240)
+        };
+        let mut submit = false;
+        let mut cancel = false;
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(panel_bg).inner_margin(Margin::ZERO))
+            .show(ui, |ui| {
+                self.launcher.render_header_banner(ui, dark);
+
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Enter your credentials").strong().size(14.0));
+                        ui.label(
+                            RichText::new(format!(
+                                "These credentials will be used to connect to {}.",
+                                cred_prompt.profile.general.display_address()
+                            ))
+                            .weak()
+                            .size(12.0),
+                        );
+
+                        if let Some(err) = &cred_prompt.error_message {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(err)
+                                    .color(Color32::from_rgb(230, 85, 85))
+                                    .size(12.0),
+                            );
+                        }
+
+                        ui.add_space(10.0);
+                        egui::Grid::new("compact_cred_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .min_col_width(86.0)
+                            .show(ui, |ui| {
+                                ui.label("User name:");
+                                let u_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut cred_prompt.username)
+                                        .hint_text("Administrator  or  DOMAIN\\user")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if !cred_prompt.focus_password_once
+                                    && cred_prompt.username.is_empty()
+                                {
+                                    u_resp.request_focus();
+                                    cred_prompt.focus_password_once = true;
+                                }
+                                if u_resp.lost_focus()
+                                    && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    submit = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("Password:");
+                                ui.horizontal(|ui| {
+                                    let pw_w = (ui.available_width() - 52.0).max(160.0);
+                                    let pw_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut cred_prompt.password)
+                                            .password(!cred_prompt.show_password)
+                                            .hint_text("Password")
+                                            .desired_width(pw_w),
+                                    );
+                                    if cred_prompt.focus_password_once
+                                        && !cred_prompt.username.is_empty()
+                                    {
+                                        pw_resp.request_focus();
+                                        cred_prompt.focus_password_once = false;
+                                    }
+                                    if pw_resp.lost_focus()
+                                        && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        submit = true;
+                                    }
+                                    let eye = if cred_prompt.show_password {
+                                        "Hide"
+                                    } else {
+                                        "Show"
+                                    };
+                                    if ui.button(eye).clicked() {
+                                        cred_prompt.show_password = !cred_prompt.show_password;
+                                    }
+                                });
+                                ui.end_row();
+
+                                if cred_prompt.needs_gateway_password {
+                                    ui.label("Gateway pass:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut cred_prompt.gateway_password,
+                                        )
+                                        .password(true)
+                                        .desired_width(f32::INFINITY),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+
+                        if !self.public_mode {
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut cred_prompt.save_to_keyring, "Remember me");
+                        }
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_sized([82.0, 26.0], egui::Button::new("Cancel"))
+                                .clicked()
+                                || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                cancel = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let can_ok = !cred_prompt.username.trim().is_empty();
+                                let ok_btn = egui::Button::new("OK")
+                                    .stroke(if can_ok {
+                                        Stroke::new(1.5, Color32::from_rgb(0, 120, 215))
+                                    } else {
+                                        Stroke::new(1.0, Color32::from_gray(140))
+                                    })
+                                    .min_size(Vec2::new(82.0, 26.0));
+                                if ui.add_enabled(can_ok, ok_btn).clicked() && can_ok {
+                                    submit = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if submit && !cred_prompt.username.trim().is_empty() {
+            let mut profile = cred_prompt.profile;
+            profile.general.username = cred_prompt.username.trim().to_owned();
+            profile.general.domain = cred_prompt.domain.trim().to_owned();
+            if self.launcher.draft.id == profile.id {
+                self.launcher.draft.general.username = profile.general.username.clone();
+            }
+            if cred_prompt.save_to_keyring && !self.public_mode {
+                let _ = CredentialStore::set_rdp_password(profile.id, &cred_prompt.password);
+                if !cred_prompt.gateway_password.is_empty() {
+                    let _ = CredentialStore::set_gateway_password(
+                        profile.id,
+                        &cred_prompt.gateway_password,
+                    );
+                }
+                if self.launcher.draft.id == profile.id {
+                    self.launcher.password_input = cred_prompt.password.clone();
+                    self.launcher.password_loaded_from_keyring = true;
+                }
+            }
+            self.start_connecting_session(
+                ctx,
+                profile,
+                SessionCredentials {
+                    rdp_password: cred_prompt.password,
+                    gateway_password: cred_prompt.gateway_password,
+                },
+            );
+        } else if cancel {
+            let sz = self.desired_launcher_size();
+            self.ensure_compact_size(ctx, sz);
+        } else {
+            self.pending_cred_prompt = Some(cred_prompt);
+        }
+    }
+
+    /// Renders the compact 1:1 mstsc "Connecting to <host>..." view until the handshake succeeds.
+    fn render_compact_connecting_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(session) = &self.connecting_session else {
+            return;
+        };
+        let title = session.title.clone();
+        let (state_text, status_detail) = {
+            let st = session.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let label = match &st.state {
+                SessionState::Connecting => format!("Initiating remote connection to {title}..."),
+                SessionState::Authenticating => {
+                    format!("Securing & authenticating with {title}...")
+                }
+                _ => st.state.label(),
+            };
+            (label, st.telemetry.last_server_status.clone())
+        };
+
+        let dark = ui.visuals().dark_mode;
+        let panel_bg = if dark {
+            Color32::from_rgb(28, 30, 36)
+        } else {
+            Color32::from_rgb(240, 240, 240)
+        };
+        let mut cancel_clicked = false;
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(panel_bg).inner_margin(Margin::ZERO))
+            .show(ui, |ui| {
+                self.launcher.render_header_banner(ui, dark);
+
+                Frame::new()
+                    .inner_margin(Margin::symmetric(18, 18))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(6.0);
+                            ui.spinner();
+                            ui.add_space(10.0);
+                            ui.label(RichText::new(state_text).strong().size(13.5));
+                            if let Some(detail) = status_detail {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(detail).weak().size(11.5));
+                            }
+                            ui.add_space(22.0);
+                            if ui
+                                .add_sized([92.0, 26.0], egui::Button::new("Cancel"))
+                                .clicked()
+                                || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                cancel_clicked = true;
+                            }
+                        });
+                    });
+            });
+
+        if cancel_clicked {
+            self.cancel_connecting_session(ctx);
+        }
+    }
+
+    /// Only shown when 1+ established remote desktop sessions exist.
     fn render_top_tab_bar(&mut self, ui: &mut egui::Ui) {
         if self.sessions.is_empty()
             || (self.is_fullscreen && matches!(self.active_view, ActiveView::Session(_)))
@@ -538,189 +1032,13 @@ impl RustopApp {
             });
     }
 
-    fn render_modals(&mut self, ctx: &egui::Context) {
-        // 1. Interactive Certificate Trust Modal (1:1 mstsc "Warn me" + SHA-256 TOFU)
-        if let Some(prompt) = self.active_cert_prompt.take() {
-            let mut decision: Option<CertTrustDecision> = None;
-            let mitm_changed = prompt.previous_fingerprint.is_some();
-
-            egui::Window::new(if mitm_changed {
-                "WARNING: Remote Certificate Changed!"
-            } else {
-                "Remote Desktop Connection — Certificate"
-            })
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_max_width(430.0);
-                if mitm_changed {
-                    Frame::new()
-                        .fill(Color32::from_rgb(165, 35, 35))
-                        .corner_radius(4.0)
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(
-                                    "The server certificate does NOT match the previously trusted fingerprint.",
-                                )
-                                .color(Color32::WHITE)
-                                .strong(),
-                            );
-                        });
-                    ui.add_space(6.0);
-                } else {
-                    ui.label(
-                        "The identity of the remote computer cannot be verified. Do you want to connect anyway?",
-                    );
-                    ui.add_space(6.0);
-                }
-
-                egui::Grid::new("cert_info_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Computer:").strong());
-                        ui.monospace(&prompt.info.endpoint);
-                        ui.end_row();
-                        ui.label(RichText::new("Subject:").strong());
-                        ui.label(&prompt.info.subject);
-                        ui.end_row();
-                        ui.label(RichText::new("Issuer:").strong());
-                        ui.label(&prompt.info.issuer);
-                        ui.end_row();
-                        ui.label(RichText::new("SHA-256:").strong());
-                        ui.monospace(RichText::new(&prompt.info.fingerprint_sha256).size(10.5));
-                        ui.end_row();
-                    });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("No").clicked() {
-                        decision = Some(CertTrustDecision::Reject);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Trust Always").clicked() {
-                            decision = Some(CertTrustDecision::TrustAlways);
-                        }
-                        if ui.button("Yes (Once)").clicked() {
-                            decision = Some(CertTrustDecision::TrustOnce);
-                        }
-                    });
-                });
-            });
-
-            if let Some(dec) = decision {
-                let _ = prompt.responder.send(dec);
-            } else {
-                self.active_cert_prompt = Some(prompt);
-            }
-        }
-
-        // 2. Interactive Credential Prompt Modal (classic Windows Security prompt)
-        if let Some(mut cred_prompt) = self.pending_cred_prompt.take() {
-            let mut submit = false;
-            let mut cancel = false;
-
-            egui::Window::new("Enter your credentials")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_width(330.0);
-                    ui.label(format!(
-                        "Connecting to {}",
-                        cred_prompt.profile.general.display_address()
-                    ));
-                    ui.add_space(6.0);
-
-                    egui::Grid::new("cred_prompt_grid")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("User name:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut cred_prompt.username)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.end_row();
-
-                            ui.label("Password:");
-                            let pw_resp = ui.add(
-                                egui::TextEdit::singleline(&mut cred_prompt.password)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                submit = true;
-                            }
-                            ui.end_row();
-
-                            if cred_prompt.needs_gateway_password {
-                                ui.label("Gateway pass:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut cred_prompt.gateway_password)
-                                        .password(true)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                ui.end_row();
-                            }
-                        });
-
-                    if !self.public_mode {
-                        ui.add_space(4.0);
-                        ui.checkbox(&mut cred_prompt.save_to_keyring, "Remember me");
-                    }
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("OK").clicked() {
-                                submit = true;
-                            }
-                        });
-                    });
-                });
-
-            if submit {
-                let mut profile = cred_prompt.profile;
-                profile.general.username = cred_prompt.username;
-                profile.general.domain = cred_prompt.domain;
-                if cred_prompt.save_to_keyring && !self.public_mode {
-                    let _ = CredentialStore::set_rdp_password(profile.id, &cred_prompt.password);
-                    if !cred_prompt.gateway_password.is_empty() {
-                        let _ = CredentialStore::set_gateway_password(
-                            profile.id,
-                            &cred_prompt.gateway_password,
-                        );
-                    }
-                    if self.launcher.draft.id == profile.id {
-                        self.launcher.password_input = cred_prompt.password.clone();
-                        self.launcher.password_loaded_from_keyring = true;
-                    }
-                }
-                self.spawn_session(
-                    ctx,
-                    profile,
-                    SessionCredentials {
-                        rdp_password: cred_prompt.password,
-                        gateway_password: cred_prompt.gateway_password,
-                    },
-                );
-            } else if !cancel {
-                self.pending_cred_prompt = Some(cred_prompt);
-            }
-        }
-
-        // 3. Trusted Certificates Manager Modal
+    fn render_utility_modals(&mut self, ctx: &egui::Context) {
+        // Trusted Certificates Manager Modal
         if self.show_trusted_certs_modal {
             let mut open = true;
             egui::Window::new("Trusted Server Certificates")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .resizable(true)
                 .default_width(420.0)
                 .show(ctx, |ui| {
@@ -740,7 +1058,7 @@ impl RustopApp {
                                                 ui.visuals().widgets.noninteractive.bg_stroke.color,
                                             ))
                                             .corner_radius(4.0)
-                                            .inner_margin(egui::Margin::same(6))
+                                            .inner_margin(Margin::same(6))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.label(
@@ -778,11 +1096,12 @@ impl RustopApp {
             }
         }
 
-        // 4. Clean Help & Preferences Modal (Theme switch + Shortcuts + Trusted Certs)
+        // Clean Help & Preferences Modal (Theme switch + Shortcuts + Trusted Certs)
         if self.show_help_modal {
             let mut open = true;
             egui::Window::new("Rustop Help")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -825,7 +1144,7 @@ impl RustopApp {
                     ui.label("• Keys ▾ bar: Send Ctrl+Alt+Del, Win, Alt+Tab");
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("CLI: rustop /v:host[:port] /f /w:W /h:H /admin [file.rdp]")
+                        RichText::new("CLI: rustop /v:host[:port] /u:user /f /w:W /h:H /admin")
                             .small()
                             .weak(),
                     );
@@ -849,26 +1168,41 @@ impl eframe::App for RustopApp {
             self.launcher.ping_status = Some(res);
         }
 
+        // Pull interactive certificate verification prompt if one arrived during handshake
         if self.active_cert_prompt.is_none()
             && let Ok(prompt) = self.cert_prompt_rx.try_recv()
         {
             self.active_cert_prompt = Some(prompt);
+            self.ensure_compact_size(&ctx, CERT_PROMPT_SIZE);
         }
+
+        // Advance in-flight compact connection (promotes to full RDP viewer once Connected!)
+        self.poll_connecting_session(&ctx);
 
         if self.startup_auto_connect {
             self.startup_auto_connect = false;
             let profile = self.launcher.draft.clone();
             let pw = self.launcher.password_input.clone();
             let gw_pw = self.launcher.gateway_password_input.clone();
-            self.initiate_connect(&ctx, profile, pw, gw_pw);
+            self.initiate_connect(&ctx, profile, pw, gw_pw, None);
         }
 
         self.render_top_tab_bar(ui);
 
         match self.active_view {
             ActiveView::Launcher => {
-                let actions = self.launcher.show(ui, &mut self.store);
-                self.handle_launcher_actions(&ctx, actions);
+                // Priority order inside the compact window (zero overlapping modals ever!):
+                // 1. Certificate Verification -> 2. Credential Prompt -> 3. Connecting Progress -> 4. Main Launcher
+                if self.active_cert_prompt.is_some() {
+                    self.render_compact_cert_view(ui, &ctx);
+                } else if self.pending_cred_prompt.is_some() {
+                    self.render_compact_credential_view(ui, &ctx);
+                } else if self.connecting_session.is_some() {
+                    self.render_compact_connecting_view(ui, &ctx);
+                } else {
+                    let actions = self.launcher.show(ui, &mut self.store);
+                    self.handle_launcher_actions(&ctx, actions);
+                }
             }
             ActiveView::Session(sid) => {
                 let mut viewer_actions = Vec::new();
@@ -902,7 +1236,7 @@ impl eframe::App for RustopApp {
                                     .unwrap_or_else(|| {
                                         self.launcher.gateway_password_input.clone()
                                     });
-                                self.initiate_connect(&ctx, profile, pw, gw_pw);
+                                self.initiate_connect(&ctx, profile, pw, gw_pw, None);
                             }
                         }
                         ViewerAction::BackToLauncher => {
@@ -938,10 +1272,13 @@ impl eframe::App for RustopApp {
             }
         }
 
-        self.render_modals(&ctx);
+        self.render_utility_modals(&ctx);
     }
 
     fn on_exit(&mut self) {
+        if let Some(mut s) = self.connecting_session.take() {
+            s.disconnect();
+        }
         for session in &mut self.sessions {
             session.disconnect();
         }
