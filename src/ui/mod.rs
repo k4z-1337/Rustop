@@ -4,14 +4,18 @@ pub mod viewer;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use egui::{Align, Color32, Frame, Layout, Margin, RichText, Stroke, Vec2, ViewportCommand};
+use egui::{Align, Color32, Frame, Layout, Margin, Pos2, RichText, Stroke, Vec2, ViewportCommand};
 use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::certs::TrustedCertStore;
 use crate::cli::CliArgs;
 use crate::credentials::CredentialStore;
-use crate::profile::{ConnectionProfile, ProfileStore, ThemePreference};
+use crate::keymap::{
+    combo_alt_f4, combo_alt_tab, combo_ctrl_alt_del, combo_print_screen, combo_task_manager,
+    combo_win_key,
+};
+use crate::profile::{ConnectionProfile, ProfileStore, ScalingMode, ThemePreference};
 use crate::rdp_file::{export_rdp_file, import_rdp_file};
 use crate::session::{
     ActiveSession, CertTrustDecision, CertTrustPrompt, SessionCredentials, SessionState,
@@ -40,7 +44,7 @@ struct PendingCredentialPrompt {
     save_to_keyring: bool,
     needs_gateway_password: bool,
     error_message: Option<String>,
-    focus_password_once: bool,
+    initial_focus_done: bool,
 }
 
 /// Top-level Rustop GUI application hosting the 1:1 classic mstsc-style Launcher,
@@ -70,6 +74,8 @@ pub struct RustopApp {
 
     // Tracks last requested compact size so we only emit ViewportCommand::InnerSize on state transitions
     last_compact_size: Option<[f32; 2]>,
+    // Remembers windowed session size so exiting Full Screen restores cleanly instead of reverting to compact launcher size
+    last_windowed_session_size: Vec2,
 
     // Async TCP ping result channel
     ping_tx: std::sync::mpsc::Sender<(bool, String)>,
@@ -143,6 +149,7 @@ impl RustopApp {
             active_cert_prompt: None,
             pending_cred_prompt: None,
             last_compact_size: Some(COMPACT_SIZE),
+            last_windowed_session_size: Vec2::new(1280.0, 760.0),
             ping_tx,
             ping_rx,
             startup_auto_connect,
@@ -198,7 +205,6 @@ impl RustopApp {
                 && (rdp_password.is_empty() || profile.general.username.trim().is_empty()))
             || needs_gw_pw
         {
-            let focus_password = !profile.general.username.trim().is_empty();
             self.pending_cred_prompt = Some(PendingCredentialPrompt {
                 username: profile.general.username.clone(),
                 domain: profile.general.domain.clone(),
@@ -212,7 +218,7 @@ impl RustopApp {
                 save_to_keyring: profile.general.save_credentials && !self.public_mode,
                 needs_gateway_password: needs_gw_pw,
                 error_message,
-                focus_password_once: focus_password,
+                initial_focus_done: false,
                 profile,
             });
             self.ensure_compact_size(ctx, CRED_PROMPT_SIZE);
@@ -298,11 +304,15 @@ impl RustopApp {
                     self.last_compact_size = None;
                     ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — Rustop")));
                     if wants_fullscreen {
+                        let win_w = f32::from(w).clamp(800.0, 1366.0);
+                        let win_h = (f32::from(h) + 28.0).clamp(540.0, 820.0);
+                        self.last_windowed_session_size = Vec2::new(win_w, win_h);
                         self.is_fullscreen = true;
                         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
                     } else {
                         let win_w = f32::from(w).clamp(800.0, 1366.0);
-                        let win_h = (f32::from(h) + 34.0).clamp(540.0, 820.0);
+                        let win_h = (f32::from(h) + 28.0).clamp(540.0, 820.0);
+                        self.last_windowed_session_size = Vec2::new(win_w, win_h);
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(win_w, win_h)));
                     }
                 }
@@ -775,6 +785,14 @@ impl RustopApp {
                         }
 
                         ui.add_space(10.0);
+                        let focus_username_now = !cred_prompt.initial_focus_done
+                            && cred_prompt.username.trim().is_empty();
+                        let focus_password_now = !cred_prompt.initial_focus_done
+                            && !cred_prompt.username.trim().is_empty();
+                        if !cred_prompt.initial_focus_done {
+                            cred_prompt.initial_focus_done = true;
+                        }
+
                         egui::Grid::new("compact_cred_grid")
                             .num_columns(2)
                             .spacing([12.0, 8.0])
@@ -786,11 +804,8 @@ impl RustopApp {
                                         .hint_text("Administrator  or  DOMAIN\\user")
                                         .desired_width(f32::INFINITY),
                                 );
-                                if !cred_prompt.focus_password_once
-                                    && cred_prompt.username.is_empty()
-                                {
+                                if focus_username_now {
                                     u_resp.request_focus();
-                                    cred_prompt.focus_password_once = true;
                                 }
                                 if u_resp.lost_focus()
                                     && ctx.input(|i| i.key_pressed(egui::Key::Enter))
@@ -808,11 +823,8 @@ impl RustopApp {
                                             .hint_text("Password")
                                             .desired_width(pw_w),
                                     );
-                                    if cred_prompt.focus_password_once
-                                        && !cred_prompt.username.is_empty()
-                                    {
+                                    if focus_password_now {
                                         pw_resp.request_focus();
-                                        cred_prompt.focus_password_once = false;
                                     }
                                     if pw_resp.lost_focus()
                                         && ctx.input(|i| i.key_pressed(egui::Key::Enter))
@@ -970,7 +982,57 @@ impl RustopApp {
         }
     }
 
-    /// Only shown when 1+ established remote desktop sessions exist.
+    /// Exits Full Screen to a properly sized normal window. When `drag_from_pos` is provided
+    /// (dragging the fullscreen top connection bar downward), positions the restored window's
+    /// title bar directly beneath the cursor and initiates a native OS window drag.
+    fn exit_fullscreen_to_windowed(&mut self, ctx: &egui::Context, drag_from_pos: Option<Pos2>) {
+        let win_size = Vec2::new(
+            self.last_windowed_session_size.x.clamp(800.0, 1440.0),
+            self.last_windowed_session_size.y.clamp(540.0, 900.0),
+        );
+        self.is_fullscreen = false;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(win_size));
+
+        if let Some(pos) = drag_from_pos {
+            let outer_min = ctx
+                .input(|i| i.viewport().outer_rect)
+                .map_or(Pos2::ZERO, |r| r.min);
+            let screen_x = outer_min.x + pos.x;
+            let screen_y = outer_min.y + pos.y;
+            let target_x = screen_x - win_size.x * 0.5;
+            let target_y = (screen_y - 16.0).max(outer_min.y);
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
+                target_x, target_y,
+            )));
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+
+    fn save_screenshot_for_session(&mut self, sid: Uuid) {
+        if let Some(session) = self.sessions.iter().find(|s| s.id == sid) {
+            let filename = format!(
+                "rustop_{}_{}.png",
+                session
+                    .title
+                    .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_"),
+                chrono::Local::now().format("%Y%m%d_%H%M%S")
+            );
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("PNG Image", &["png"])
+                .set_file_name(&filename)
+                .save_file()
+                && let Err(err) = session.save_screenshot(&path)
+            {
+                self.launcher.status_banner = Some((false, format!("Screenshot failed: {err}")));
+            }
+        }
+    }
+
+    /// Only shown when 1+ established remote desktop sessions exist in windowed mode.
+    /// Houses session tabs on the left and quick session controls on the right so ZERO floating
+    /// overlay obscures the remote desktop when windowed.
     fn render_top_tab_bar(&mut self, ui: &mut egui::Ui) {
         if self.sessions.is_empty()
             || (self.is_fullscreen && matches!(self.active_view, ActiveView::Session(_)))
@@ -978,14 +1040,23 @@ impl RustopApp {
             return;
         }
         let ctx = ui.ctx().clone();
+        let active_sid = match self.active_view {
+            ActiveView::Session(sid) => Some(sid),
+            ActiveView::Launcher => None,
+        };
+        let mut req_fullscreen = false;
+        let mut req_screenshot: Option<Uuid> = None;
 
         egui::Panel::top("rustop_top_bar")
-            .exact_size(32.0)
+            .exact_size(28.0)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let on_launcher = self.active_view == ActiveView::Launcher;
                     if ui
-                        .selectable_label(on_launcher, RichText::new("+ Connect").strong())
+                        .selectable_label(
+                            on_launcher,
+                            RichText::new("+ Connect").strong().size(12.0),
+                        )
                         .clicked()
                     {
                         self.active_view = ActiveView::Launcher;
@@ -1012,13 +1083,85 @@ impl RustopApp {
                         };
                         let active = self.active_view == ActiveView::Session(s.id);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("●").color(dot_col).size(10.0));
-                            if ui.selectable_label(active, &s.title).clicked() {
+                            ui.label(RichText::new("●").color(dot_col).size(9.5));
+                            if ui
+                                .selectable_label(active, RichText::new(&s.title).size(12.0))
+                                .clicked()
+                            {
                                 to_select = Some(s.id);
                             }
                             if ui.small_button("×").clicked() {
                                 to_close = Some(s.id);
                             }
+                        });
+                    }
+
+                    if let Some(sid) = active_sid
+                        && let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid)
+                    {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button("Full Screen")
+                                .on_hover_text("Enter Full Screen (Ctrl+Alt+Enter)")
+                                .clicked()
+                            {
+                                req_fullscreen = true;
+                            }
+                            if ui
+                                .small_button(if self.show_diagnostics {
+                                    "Info ●"
+                                } else {
+                                    "Info"
+                                })
+                                .on_hover_text("Toggle live session diagnostics & logs")
+                                .clicked()
+                            {
+                                self.show_diagnostics = !self.show_diagnostics;
+                            }
+                            if ui
+                                .small_button("Shot")
+                                .on_hover_text("Save remote desktop screenshot as PNG")
+                                .clicked()
+                            {
+                                req_screenshot = Some(sid);
+                            }
+                            if ui
+                                .small_button(session.scaling_mode.label())
+                                .on_hover_text("Cycle scaling (Dynamic / Fit / 1:1)")
+                                .clicked()
+                            {
+                                session.scaling_mode = match session.scaling_mode {
+                                    ScalingMode::DynamicResize => ScalingMode::FitToWindow,
+                                    ScalingMode::FitToWindow => ScalingMode::NativeOneToOne,
+                                    ScalingMode::NativeOneToOne => ScalingMode::DynamicResize,
+                                };
+                            }
+                            ui.menu_button("Keys ▾", |ui| {
+                                if ui.button("Ctrl+Alt+Del").clicked() {
+                                    session.send_operations(combo_ctrl_alt_del());
+                                    ui.close();
+                                }
+                                if ui.button("Windows Key").clicked() {
+                                    session.send_operations(combo_win_key());
+                                    ui.close();
+                                }
+                                if ui.button("Alt+Tab").clicked() {
+                                    session.send_operations(combo_alt_tab());
+                                    ui.close();
+                                }
+                                if ui.button("Task Manager (Ctrl+Shift+Esc)").clicked() {
+                                    session.send_operations(combo_task_manager());
+                                    ui.close();
+                                }
+                                if ui.button("Alt+F4").clicked() {
+                                    session.send_operations(combo_alt_f4());
+                                    ui.close();
+                                }
+                                if ui.button("PrintScreen").clicked() {
+                                    session.send_operations(combo_print_screen());
+                                    ui.close();
+                                }
+                            });
                         });
                     }
 
@@ -1030,6 +1173,20 @@ impl RustopApp {
                     }
                 });
             });
+
+        if req_fullscreen {
+            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect)
+                && rect.width() >= 640.0
+                && rect.height() >= 480.0
+            {
+                self.last_windowed_session_size = rect.size();
+            }
+            self.is_fullscreen = true;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        }
+        if let Some(sid) = req_screenshot {
+            self.save_screenshot_for_session(sid);
+        }
     }
 
     fn render_utility_modals(&mut self, ctx: &egui::Context) {
@@ -1219,9 +1376,28 @@ impl eframe::App for RustopApp {
 
                 for act in viewer_actions {
                     match act {
+                        ViewerAction::Minimize => {
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
                         ViewerAction::ToggleFullscreen => {
-                            self.is_fullscreen = !self.is_fullscreen;
-                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
+                            if self.is_fullscreen {
+                                self.exit_fullscreen_to_windowed(&ctx, None);
+                            } else {
+                                if let Some(rect) = ctx.input(|i| i.viewport().inner_rect)
+                                    && rect.width() >= 640.0
+                                    && rect.height() >= 480.0
+                                {
+                                    self.last_windowed_session_size = rect.size();
+                                }
+                                self.is_fullscreen = true;
+                                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                            }
+                        }
+                        ViewerAction::DragUnmaximize(pos) => {
+                            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                                session.release_all_input();
+                            }
+                            self.exit_fullscreen_to_windowed(&ctx, Some(pos));
                         }
                         ViewerAction::Disconnect => {
                             self.close_session(&ctx, sid);
@@ -1242,30 +1418,11 @@ impl eframe::App for RustopApp {
                         ViewerAction::BackToLauncher => {
                             self.active_view = ActiveView::Launcher;
                             if self.is_fullscreen {
-                                self.is_fullscreen = false;
-                                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                                self.exit_fullscreen_to_windowed(&ctx, None);
                             }
                         }
                         ViewerAction::SaveScreenshot => {
-                            if let Some(session) = self.sessions.iter().find(|s| s.id == sid) {
-                                let filename = format!(
-                                    "rustop_{}_{}.png",
-                                    session.title.replace(
-                                        ['/', '\\', ':', '*', '?', '"', '<', '>', '|'],
-                                        "_"
-                                    ),
-                                    chrono::Local::now().format("%Y%m%d_%H%M%S")
-                                );
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("PNG Image", &["png"])
-                                    .set_file_name(&filename)
-                                    .save_file()
-                                    && let Err(err) = session.save_screenshot(&path)
-                                {
-                                    self.launcher.status_banner =
-                                        Some((false, format!("Screenshot failed: {err}")));
-                                }
-                            }
+                            self.save_screenshot_for_session(sid);
                         }
                     }
                 }

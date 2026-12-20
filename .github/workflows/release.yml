@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.1.1)"
+        description: "Release tag name (e.g. v0.1.2)"
         required: true
-        default: "v0.1.1"
+        default: "v0.1.2"
 
 permissions:
   contents: write
@@ -151,7 +151,7 @@ jobs:
           mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
           cp target/release/rustop "${APP_DIR}/Contents/MacOS/rustop"
           chmod +x "${APP_DIR}/Contents/MacOS/rustop"
-          sed "s/0\.1\.1/${{ steps.ver.outputs.semver }}/g" installer/macos/Info.plist > "${APP_DIR}/Contents/Info.plist"
+          sed -E "s/<string>[0-9]+\.[0-9]+\.[0-9]+<\/string>/<string>${{ steps.ver.outputs.semver }}<\/string>/g" installer/macos/Info.plist > "${APP_DIR}/Contents/Info.plist"
 
           ICONSET="dist/Rustop.iconset"
           mkdir -p "${ICONSET}"

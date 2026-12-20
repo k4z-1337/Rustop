@@ -502,6 +502,18 @@ pub fn build_ironrdp_config(
         .context("failed to build IronRDP client configuration")
 }
 
+/// Splits an arbitrary signed `WHEEL_DELTA` rotation into wire-safe RDP `MousePdu` chunks
+/// within `[-255, 255]` (MS-RDPBCGR 9-bit two's-complement wheel rotation mask).
+pub fn split_wheel_units(mut wheel_units: i32) -> Vec<i16> {
+    let mut chunks = Vec::new();
+    while wheel_units != 0 {
+        let chunk = wheel_units.clamp(-255, 255) as i16;
+        chunks.push(chunk);
+        wheel_units -= i32::from(chunk);
+    }
+    chunks
+}
+
 /// Classifies CredSSP/NTLM/Kerberos authentication errors into friendly classic `mstsc.exe`
 /// messages so the UI can immediately re-prompt for credentials.
 pub fn classify_auth_failure(raw_error: &str) -> Option<String> {
@@ -534,6 +546,17 @@ pub struct ActiveSession {
     pub scaling_mode: ScalingMode,
     pub show_connection_bar: bool,
     pub pin_connection_bar: bool,
+    /// Horizontal position of the top connection bar along the screen edge (`0.0` = left, `0.5` = center, `1.0` = right).
+    pub bar_x_ratio: f32,
+    /// Last measured logical width of the flat top connection bar for accurate horizontal dragging.
+    pub bar_last_width: f32,
+    /// Whether the connection bar is shrunk to compact mini mode.
+    pub bar_collapsed: bool,
+    /// Keeps the auto-hidden connection bar revealed briefly while interacting or hovering menus.
+    pub bar_revealed: bool,
+    /// Sub-unit scroll remainder accumulators for smooth precision-touchpad scrolling.
+    pub scroll_rem_x: f32,
+    pub scroll_rem_y: f32,
     pub clipboard_enabled: bool,
     pub input_sender: RdpInputSender,
     pub shared: Arc<Mutex<SessionSharedState>>,
@@ -848,6 +871,12 @@ impl ActiveSession {
             scaling_mode,
             show_connection_bar,
             pin_connection_bar,
+            bar_x_ratio: 0.5,
+            bar_last_width: 340.0,
+            bar_collapsed: false,
+            bar_revealed: false,
+            scroll_rem_x: 0.0,
+            scroll_rem_y: 0.0,
             clipboard_enabled,
             input_sender,
             shared,
@@ -900,20 +929,55 @@ impl ActiveSession {
         self.send_operations([op]);
     }
 
-    pub fn send_wheel(&mut self, horizontal: bool, steps: i16) {
-        if steps == 0 {
+    /// Sends vertical or horizontal mouse wheel rotation in raw Windows `WHEEL_DELTA` units
+    /// (`120` = 1 standard mouse notch). Large fast-fling deltas are split cleanly into wire-safe
+    /// `[-255, 255]` chunks so nothing is silently truncated.
+    pub fn send_wheel(&mut self, horizontal: bool, wheel_units: i32) {
+        let chunks = split_wheel_units(wheel_units);
+        if chunks.is_empty() {
             return;
         }
-        self.send_operations([Operation::WheelRotations(WheelRotations {
-            is_vertical: !horizontal,
-            rotation_units: steps,
-        })]);
+        let ops: Vec<Operation> = chunks
+            .into_iter()
+            .map(|chunk| {
+                Operation::WheelRotations(WheelRotations {
+                    is_vertical: !horizontal,
+                    rotation_units: chunk,
+                })
+            })
+            .collect();
+        self.send_operations(ops);
+    }
+
+    /// Accumulates fractional `WHEEL_DELTA` units (for Windows Precision Touchpads and macOS/Wayland
+    /// trackpads) and forwards whole units cleanly with zero lost micro-scrolls.
+    pub fn send_wheel_fractional(&mut self, horizontal: bool, delta_units: f32) {
+        if !delta_units.is_finite() || delta_units.abs() < 1e-4 {
+            return;
+        }
+        let rem = if horizontal {
+            &mut self.scroll_rem_x
+        } else {
+            &mut self.scroll_rem_y
+        };
+        // Reset residual remainder if the user reverses scroll direction
+        if (*rem > 0.0 && delta_units < 0.0) || (*rem < 0.0 && delta_units > 0.0) {
+            *rem = 0.0;
+        }
+        let total = *rem + delta_units;
+        let whole = total.trunc() as i32;
+        *rem = total - whole as f32;
+        if whole != 0 {
+            self.send_wheel(horizontal, whole);
+        }
     }
 
     /// Releases every currently held key/button (called on focus loss to prevent stuck modifiers).
     pub fn release_all_input(&mut self) {
         let events = self.input_db.release_all();
         self.modifiers_held.clear();
+        self.scroll_rem_x = 0.0;
+        self.scroll_rem_y = 0.0;
         if !events.is_empty() {
             let _ = self.input_sender.try_send(RdpInputEvent::FastPath(events));
         }
@@ -1122,4 +1186,38 @@ fn attach_windows_rdpdr(
         client.with_rdpdr_backend_factory(Box::new(factory)),
         watcher,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_wheel_units_chunks_wire_safely() {
+        assert!(split_wheel_units(0).is_empty());
+        assert_eq!(split_wheel_units(120), vec![120]);
+        assert_eq!(split_wheel_units(-120), vec![-120]);
+        assert_eq!(split_wheel_units(255), vec![255]);
+        assert_eq!(split_wheel_units(-255), vec![-255]);
+        assert_eq!(split_wheel_units(480), vec![255, 225]);
+        assert_eq!(split_wheel_units(-600), vec![-255, -255, -90]);
+        for total in [-1000, -511, -120, -1, 1, 120, 511, 1000] {
+            let chunks = split_wheel_units(total);
+            assert!(chunks.iter().all(|&c| (-255..=255).contains(&c) && c != 0));
+            let sum: i32 = chunks.into_iter().map(i32::from).sum();
+            assert_eq!(sum, total);
+        }
+    }
+
+    #[test]
+    fn classify_auth_failure_maps_ntstatus_cleanly() {
+        let msg =
+            classify_auth_failure("CredSSP server returned STATUS_LOGON_FAILURE [0xc000006d]");
+        assert!(msg.is_some());
+        assert!(msg.unwrap().contains("did not work"));
+
+        assert!(classify_auth_failure("STATUS_ACCOUNT_LOCKED_OUT").is_some());
+        assert!(classify_auth_failure("0xc0000071").is_some());
+        assert!(classify_auth_failure("TCP connection timed out").is_none());
+    }
 }

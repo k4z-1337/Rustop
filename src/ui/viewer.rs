@@ -13,7 +13,10 @@ use crate::session::{ActiveSession, RemotePointer, SessionState};
 
 /// Actions emitted by an active RDP viewer back to `RustopApp`.
 pub enum ViewerAction {
+    Minimize,
     ToggleFullscreen,
+    /// Triggered when the user pulls the fullscreen top connection bar downward like a native title bar.
+    DragUnmaximize(Pos2),
     Disconnect,
     Reconnect,
     BackToLauncher,
@@ -199,17 +202,12 @@ pub fn show_session_viewer(
                 canvas_rect
             };
 
-            // Check whether pointer is near top edge to reveal auto-hidden connection bar
-            let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-            let near_top = pointer_pos.is_some_and(|p| p.y <= panel_rect.top() + 44.0);
-            let show_bar = session.show_connection_bar
-                && (session.pin_connection_bar
-                    || !is_fullscreen
-                    || near_top
-                    || state != SessionState::Connected);
-
-            let bar_hovered = if show_bar {
-                render_floating_connection_bar(
+            // Classic mstsc.exe flat connection bar in Full Screen mode (windowed mode uses the
+            // native OS title bar + slim top tab strip so zero remote pixels are obscured).
+            let bar_hovered = if is_fullscreen
+                && (session.show_connection_bar || state != SessionState::Connected)
+            {
+                render_flat_connection_bar(
                     ui,
                     panel_rect,
                     session,
@@ -224,7 +222,7 @@ pub fn show_session_viewer(
             };
 
             // Forward keyboard & mouse events to the remote host when connected and not interacting with bar/modals
-            let modal_open = ctx.egui_wants_keyboard_input();
+            let modal_open = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx);
             if state == SessionState::Connected && window_focused && !bar_hovered && !modal_open {
                 forward_session_input(
                     &ctx,
@@ -246,8 +244,168 @@ pub fn show_session_viewer(
     actions
 }
 
+/// Vector icon shapes for the classic flat RDP fullscreen connection bar.
+/// Drawn directly with `egui::Painter` so every button is razor-sharp at any DPI
+/// across Windows, Linux, and macOS without relying on emoji/symbol font coverage.
+#[derive(Clone, Copy)]
+enum BarIcon {
+    Pin { pinned: bool },
+    ChevronLeft,
+    ChevronRight,
+    Minimize,
+    Restore,
+    Close,
+}
+
+/// Renders a flat borderless vector-icon button inside the classic RDP fullscreen connection bar.
+fn flat_bar_icon_button(
+    ui: &mut egui::Ui,
+    icon: BarIcon,
+    width: f32,
+    hover_bg: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let desired = Vec2::new(width, 20.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        let bg = if resp.is_pointer_button_down_on() {
+            hover_bg.linear_multiply(0.85)
+        } else {
+            hover_bg
+        };
+        ui.painter().rect_filled(rect, 3.0, bg);
+    }
+
+    let p = ui.painter();
+    let c = rect.center();
+    let fg = Color32::WHITE;
+    let stroke = Stroke::new(1.3, fg);
+
+    match icon {
+        BarIcon::Pin { pinned } => {
+            if pinned {
+                // Vertical pushed-in pushpin (classic pinned state)
+                p.line_segment(
+                    [
+                        Pos2::new(c.x - 3.5, c.y - 4.0),
+                        Pos2::new(c.x + 3.5, c.y - 4.0),
+                    ],
+                    stroke,
+                );
+                p.rect_filled(
+                    Rect::from_center_size(Pos2::new(c.x, c.y - 1.5), Vec2::new(4.5, 4.0)),
+                    0.5,
+                    fg,
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(c.x - 4.0, c.y + 1.0),
+                        Pos2::new(c.x + 4.0, c.y + 1.0),
+                    ],
+                    stroke,
+                );
+                p.line_segment(
+                    [Pos2::new(c.x, c.y + 1.0), Pos2::new(c.x, c.y + 5.2)],
+                    stroke,
+                );
+            } else {
+                // Horizontal unpinned pushpin (auto-hide enabled)
+                let muted = Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 195));
+                p.line_segment(
+                    [
+                        Pos2::new(c.x - 4.2, c.y - 3.0),
+                        Pos2::new(c.x - 4.2, c.y + 3.0),
+                    ],
+                    muted,
+                );
+                p.rect_stroke(
+                    Rect::from_center_size(Pos2::new(c.x - 1.5, c.y), Vec2::new(4.0, 4.0)),
+                    0.5,
+                    muted,
+                    egui::StrokeKind::Inside,
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + 1.0, c.y - 3.5),
+                        Pos2::new(c.x + 1.0, c.y + 3.5),
+                    ],
+                    muted,
+                );
+                p.line_segment(
+                    [Pos2::new(c.x + 1.0, c.y), Pos2::new(c.x + 5.0, c.y)],
+                    muted,
+                );
+            }
+        }
+        BarIcon::ChevronLeft => {
+            let s = Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
+            p.line_segment(
+                [Pos2::new(c.x + 2.0, c.y - 3.5), Pos2::new(c.x - 2.0, c.y)],
+                s,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 2.0, c.y), Pos2::new(c.x + 2.0, c.y + 3.5)],
+                s,
+            );
+        }
+        BarIcon::ChevronRight => {
+            let s = Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
+            p.line_segment(
+                [Pos2::new(c.x - 2.0, c.y - 3.5), Pos2::new(c.x + 2.0, c.y)],
+                s,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x - 2.0, c.y + 3.5)],
+                s,
+            );
+        }
+        BarIcon::Minimize => {
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 4.5, c.y + 1.0),
+                    Pos2::new(c.x + 4.5, c.y + 1.0),
+                ],
+                stroke,
+            );
+        }
+        BarIcon::Restore => {
+            // Classic Windows overlapping double-square restore icon
+            let front = Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 2.5), Vec2::new(6.8, 6.8));
+            p.rect_stroke(front, 0.5, stroke, egui::StrokeKind::Inside);
+            // Back square top & right edges peeking behind
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 2.0, c.y - 4.5),
+                    Pos2::new(c.x + 4.5, c.y - 4.5),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x + 4.5, c.y - 4.5),
+                    Pos2::new(c.x + 4.5, c.y + 2.0),
+                ],
+                stroke,
+            );
+        }
+        BarIcon::Close => {
+            let r = 3.8;
+            p.line_segment(
+                [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+                stroke,
+            );
+        }
+    }
+
+    resp.on_hover_text(tooltip)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn render_floating_connection_bar(
+fn render_flat_connection_bar(
     ui: &egui::Ui,
     panel_rect: Rect,
     session: &mut ActiveSession,
@@ -258,167 +416,349 @@ fn render_floating_connection_bar(
     actions: &mut Vec<ViewerAction>,
 ) -> bool {
     let ctx = ui.ctx();
-    let bar_pos = Pos2::new(panel_rect.center().x, panel_rect.top() + 8.0);
-    let area_resp = egui::Area::new(ui.make_persistent_id("rustop_floating_conn_bar"))
-        .anchor(
-            egui::Align2::CENTER_TOP,
-            Vec2::new(0.0, bar_pos.y - panel_rect.top()),
-        )
+    let drag_id = ui.make_persistent_id(("rustop_conn_bar_drag", session.id));
+    let dragging_bar = ctx.dragged_id() == Some(drag_id);
+    let menu_open = egui::Popup::is_any_open(ctx);
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+
+    let bar_fill = Color32::from_rgb(30, 86, 155);
+    let bar_border = Color32::from_rgb(72, 134, 210);
+    let hover_light = Color32::from_rgba_unmultiplied(255, 255, 255, 44);
+    let hover_close = Color32::from_rgb(206, 48, 48);
+
+    // Compute flush-top horizontal position from `bar_x_ratio`
+    let est_w = session.bar_last_width.clamp(110.0, panel_rect.width());
+    let min_x = panel_rect.left();
+    let max_x = (panel_rect.right() - est_w).max(min_x);
+    let bar_x = min_x + (max_x - min_x) * session.bar_x_ratio.clamp(0.0, 1.0);
+
+    // Classic mstsc.exe auto-hide: unpinned bar collapses to a sleek 3px top-edge sliver and
+    // drops open immediately whenever the pointer touches the top edge of the screen.
+    let force_open = session.pin_connection_bar
+        || *state != SessionState::Connected
+        || menu_open
+        || dragging_bar;
+    if force_open || pointer_pos.is_some_and(|p| p.y <= panel_rect.top() + 5.0) {
+        session.bar_revealed = true;
+    } else if session.bar_revealed {
+        let still_near_bar = pointer_pos.is_some_and(|p| {
+            p.y <= panel_rect.top() + 34.0 && p.x >= bar_x - 24.0 && p.x <= bar_x + est_w + 24.0
+        });
+        if !still_near_bar {
+            session.bar_revealed = false;
+        }
+    }
+
+    if !session.bar_revealed {
+        // Sleek 3px top peek sliver showing where the auto-hidden connection bar lives
+        let sliver_w = 148.0_f32.min(panel_rect.width());
+        let sliver_max_x = (panel_rect.right() - sliver_w).max(min_x);
+        let sliver_x = min_x + (sliver_max_x - min_x) * session.bar_x_ratio.clamp(0.0, 1.0);
+        let sliver_rect = Rect::from_min_size(
+            Pos2::new(sliver_x, panel_rect.top()),
+            Vec2::new(sliver_w, 4.0),
+        );
+        let sliver_resp = egui::Area::new(ui.make_persistent_id("rustop_conn_bar_sliver"))
+            .fixed_pos(sliver_rect.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(sliver_rect.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 3,
+                        se: 3,
+                    },
+                    Color32::from_rgba_unmultiplied(46, 118, 205, 210),
+                );
+                if resp.hovered() || resp.clicked() {
+                    session.bar_revealed = true;
+                }
+                resp
+            });
+        return sliver_resp.inner.hovered();
+    }
+
+    let area_resp = egui::Area::new(ui.make_persistent_id("rustop_flat_conn_bar"))
+        .fixed_pos(Pos2::new(bar_x, panel_rect.top()))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(24, 30, 42, 238))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(66, 128, 220)))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::symmetric(10, 5))
+                .fill(bar_fill)
+                .stroke(Stroke::new(1.0, bar_border))
+                .corner_radius(egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 5,
+                    se: 5,
+                })
+                .inner_margin(egui::Margin {
+                    left: 5,
+                    right: 4,
+                    top: 1,
+                    bottom: 2,
+                })
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
                     ui.horizontal(|ui| {
-                        // Pin toggle (classic mstsc.exe pin button!)
-                        let pin_text = if session.pin_connection_bar {
-                            "📌"
-                        } else {
-                            "📍"
-                        };
-                        if ui
-                            .small_button(pin_text)
-                            .on_hover_text(if session.pin_connection_bar {
-                                "Unpin connection bar (auto-hide in fullscreen)"
+                        // 1. Pin / Unpin (classic mstsc.exe pushpin)
+                        if flat_bar_icon_button(
+                            ui,
+                            BarIcon::Pin {
+                                pinned: session.pin_connection_bar,
+                            },
+                            22.0,
+                            hover_light,
+                            if session.pin_connection_bar {
+                                "Unpin connection bar (auto-hide)"
                             } else {
                                 "Pin connection bar"
-                            })
-                            .clicked()
+                            },
+                        )
+                        .clicked()
                         {
                             session.pin_connection_bar = !session.pin_connection_bar;
                         }
 
-                        // Security lock indicator
+                        // 2. Draggable Title-Bar Grip + Lock Status + Hostname
                         let lock_col = if telemetry.tls_active {
-                            Color32::from_rgb(76, 200, 125)
+                            Color32::from_rgb(108, 232, 152)
                         } else {
-                            Color32::from_rgb(230, 185, 70)
+                            Color32::from_rgb(245, 204, 96)
                         };
-                        ui.label(RichText::new("🔒").color(lock_col)).on_hover_text(
-                            if telemetry.tls_active {
-                                "Encrypted TLS / NLA RDP connection"
-                            } else {
-                                "Connecting / Standard RDP security"
-                            },
-                        );
+                        let title_text = if session.bar_collapsed && session.title.chars().count() > 16
+                        {
+                            let prefix: String = session.title.chars().take(15).collect();
+                            format!("{prefix}…")
+                        } else {
+                            session.title.clone()
+                        };
+                        let font = egui::FontId::proportional(12.0);
+                        let title_galley =
+                            ui.painter()
+                                .layout_no_wrap(title_text.clone(), font, Color32::WHITE);
+                        let grip_w = (title_galley.size().x + 36.0).clamp(72.0, 260.0);
+                        let (grip_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(grip_w, 20.0), Sense::hover());
+                        let drag_resp = ui.interact(grip_rect, drag_id, Sense::click_and_drag());
 
-                        // Host title
-                        ui.label(
-                            RichText::new(&session.title)
-                                .color(Color32::WHITE)
-                                .strong()
-                                .size(12.5),
-                        );
-
-                        // Live RTT / FPS badge
-                        if *state == SessionState::Connected {
-                            let stats = match telemetry.average_rtt_ms {
-                                Some(rtt) => format!("{rtt} ms • {:.0} fps", telemetry.fps),
-                                None => format!("{:.0} fps", telemetry.fps),
-                            };
-                            ui.label(
-                                RichText::new(stats)
-                                    .color(Color32::from_rgb(160, 185, 220))
-                                    .size(11.0),
+                        if drag_resp.hovered() {
+                            ui.painter().rect_filled(
+                                grip_rect,
+                                3.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
                             );
                         }
-
-                        ui.separator();
-
-                        // Special key combos menu
-                        ui.menu_button(
-                            RichText::new("Keys ▾").color(Color32::WHITE).size(12.0),
-                            |ui| {
-                                if ui.button("Send Ctrl+Alt+Del").clicked() {
-                                    session.send_operations(combo_ctrl_alt_del());
-                                    ui.close();
-                                }
-                                if ui.button("Send Windows Key").clicked() {
-                                    session.send_operations(combo_win_key());
-                                    ui.close();
-                                }
-                                if ui.button("Send Alt+Tab").clicked() {
-                                    session.send_operations(combo_alt_tab());
-                                    ui.close();
-                                }
-                                if ui.button("Task Manager (Ctrl+Shift+Esc)").clicked() {
-                                    session.send_operations(combo_task_manager());
-                                    ui.close();
-                                }
-                                if ui.button("Send Alt+F4").clicked() {
-                                    session.send_operations(combo_alt_f4());
-                                    ui.close();
-                                }
-                                if ui.button("Send PrintScreen").clicked() {
-                                    session.send_operations(combo_print_screen());
-                                    ui.close();
-                                }
-                            },
+                        // Subtle 6-dot drag grip on the left
+                        let dot_col = Color32::from_rgba_unmultiplied(255, 255, 255, 130);
+                        let gx = grip_rect.left() + 5.0;
+                        let cy = grip_rect.center().y;
+                        for dx in [0.0, 3.5] {
+                            for dy in [-3.5, 0.0, 3.5] {
+                                ui.painter().circle_filled(
+                                    Pos2::new(gx + dx, cy + dy),
+                                    0.9,
+                                    dot_col,
+                                );
+                            }
+                        }
+                        // Encryption status dot
+                        ui.painter().circle_filled(
+                            Pos2::new(grip_rect.left() + 16.5, cy),
+                            3.2,
+                            lock_col,
                         );
+                        // Host title text
+                        let text_pos = Pos2::new(
+                            grip_rect.left() + 24.5,
+                            cy - title_galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(text_pos, title_galley, Color32::WHITE);
 
-                        // Scaling mode switcher
-                        if ui
-                            .small_button(
-                                RichText::new(session.scaling_mode.label())
-                                    .color(Color32::WHITE)
-                                    .size(11.5),
-                            )
-                            .on_hover_text("Cycle scaling mode (Dynamic Resize / Fit Window / 1:1)")
-                            .clicked()
-                        {
-                            session.scaling_mode = match session.scaling_mode {
-                                ScalingMode::DynamicResize => ScalingMode::FitToWindow,
-                                ScalingMode::FitToWindow => ScalingMode::NativeOneToOne,
-                                ScalingMode::NativeOneToOne => ScalingMode::DynamicResize,
-                            };
+                        if drag_resp.dragged() {
+                            ctx.set_cursor_icon(CursorIcon::Grabbing);
+                            let travel = (panel_rect.width() - session.bar_last_width).max(1.0);
+                            session.bar_x_ratio = (session.bar_x_ratio
+                                + drag_resp.drag_delta().x / travel)
+                                .clamp(0.0, 1.0);
+
+                            // Title-bar drag-to-unmaximize: pulling down off the top edge exits
+                            // Full Screen and immediately begins moving the restored window!
+                            if is_fullscreen
+                                && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+                            {
+                                let pull_y = ctx
+                                    .input(|i| i.pointer.press_origin())
+                                    .map_or(pos.y - panel_rect.top(), |orig| pos.y - orig.y);
+                                if pull_y > 26.0 || pos.y > panel_rect.top() + 40.0 {
+                                    actions.push(ViewerAction::DragUnmaximize(pos));
+                                }
+                            }
+                        } else if drag_resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::Grab);
                         }
 
-                        // Screenshot PNG
-                        if ui
-                            .small_button(RichText::new("Shot").color(Color32::WHITE).size(11.5))
-                            .on_hover_text("Save remote desktop screenshot as PNG")
-                            .clicked()
-                        {
-                            actions.push(ViewerAction::SaveScreenshot);
-                        }
-
-                        // Diagnostics drawer toggle
-                        let diag_col = if *show_diagnostics {
-                            Color32::from_rgb(100, 180, 255)
-                        } else {
-                            Color32::WHITE
-                        };
-                        if ui
-                            .small_button(RichText::new("Info").color(diag_col).size(11.5))
-                            .on_hover_text("Toggle live session diagnostics & logs")
-                            .clicked()
-                        {
-                            *show_diagnostics = !*show_diagnostics;
-                        }
-
-                        // Fullscreen toggle (classic Ctrl+Alt+Enter / Ctrl+Alt+Break)
-                        let fs_label = if is_fullscreen { "Restore" } else { "Full" };
-                        if ui
-                            .small_button(RichText::new(fs_label).color(Color32::WHITE).size(11.5))
-                            .on_hover_text("Toggle full screen (Ctrl+Alt+Enter)")
-                            .clicked()
-                        {
+                        // Classic Windows title-bar double-click toggles Full Screen / Restore
+                        if drag_resp.double_clicked() {
                             actions.push(ViewerAction::ToggleFullscreen);
                         }
 
-                        // Disconnect button
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("×").color(Color32::WHITE).strong().size(13.0),
+                        drag_resp.on_hover_text(
+                            "Drag left/right to move bar • Drag down or double-click to restore & move window",
+                        );
+
+                        // 3. Shrink / Expand chevron
+                        if flat_bar_icon_button(
+                            ui,
+                            if session.bar_collapsed {
+                                BarIcon::ChevronRight
+                            } else {
+                                BarIcon::ChevronLeft
+                            },
+                            18.0,
+                            hover_light,
+                            if session.bar_collapsed {
+                                "Expand connection bar"
+                            } else {
+                                "Shrink connection bar"
+                            },
+                        )
+                        .clicked()
+                        {
+                            session.bar_collapsed = !session.bar_collapsed;
+                        }
+
+                        if !session.bar_collapsed {
+                            // 4. Compact Tools / Keys Menu (▾)
+                            let default_visuals = ui.visuals().clone();
+                            ui.scope(|ui| {
+                                ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                                    Color32::TRANSPARENT;
+                                ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                                ui.visuals_mut().widgets.hovered.weak_bg_fill = hover_light;
+                                ui.visuals_mut().widgets.hovered.bg_fill = hover_light;
+                                ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+                                ui.visuals_mut().widgets.open.weak_bg_fill = hover_light;
+                                ui.visuals_mut().widgets.open.bg_fill = hover_light;
+                                ui.visuals_mut().widgets.open.bg_stroke = Stroke::NONE;
+                                ui.menu_button(
+                                    RichText::new("▾").color(Color32::WHITE).size(12.5),
+                                    |ui| {
+                                        *ui.visuals_mut() = default_visuals.clone();
+                                        ui.label(RichText::new("Send Keys").weak().small());
+                                        if ui.button("Ctrl+Alt+Del").clicked() {
+                                            session.send_operations(combo_ctrl_alt_del());
+                                            ui.close();
+                                        }
+                                        if ui.button("Windows Key").clicked() {
+                                            session.send_operations(combo_win_key());
+                                            ui.close();
+                                        }
+                                        if ui.button("Alt+Tab").clicked() {
+                                            session.send_operations(combo_alt_tab());
+                                            ui.close();
+                                        }
+                                        if ui.button("Task Manager (Ctrl+Shift+Esc)").clicked() {
+                                            session.send_operations(combo_task_manager());
+                                            ui.close();
+                                        }
+                                        if ui.button("Alt+F4").clicked() {
+                                            session.send_operations(combo_alt_f4());
+                                            ui.close();
+                                        }
+                                        if ui.button("PrintScreen").clicked() {
+                                            session.send_operations(combo_print_screen());
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        ui.label(RichText::new("Display Scaling").weak().small());
+                                        for mode in [
+                                            ScalingMode::DynamicResize,
+                                            ScalingMode::FitToWindow,
+                                            ScalingMode::NativeOneToOne,
+                                        ] {
+                                            if ui
+                                                .selectable_label(
+                                                    session.scaling_mode == mode,
+                                                    mode.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                session.scaling_mode = mode;
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui.button("Save Screenshot (PNG)...").clicked() {
+                                            actions.push(ViewerAction::SaveScreenshot);
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .checkbox(show_diagnostics, "Session Diagnostics")
+                                            .clicked()
+                                        {
+                                            ui.close();
+                                        }
+                                        if *state == SessionState::Connected {
+                                            ui.separator();
+                                            let stats = match telemetry.average_rtt_ms {
+                                                Some(rtt) => format!(
+                                                    "{rtt} ms • {:.0} fps • {}",
+                                                    telemetry.fps,
+                                                    if telemetry.tls_active { "TLS" } else { "RDP" }
+                                                ),
+                                                None => format!(
+                                                    "{:.0} fps • {}",
+                                                    telemetry.fps,
+                                                    if telemetry.tls_active { "TLS" } else { "RDP" }
+                                                ),
+                                            };
+                                            ui.label(RichText::new(stats).weak().small());
+                                        }
+                                    },
                                 )
-                                .fill(Color32::from_rgb(195, 55, 55)),
+                                .response
+                                .on_hover_text("Keys, Scaling, Screenshot & Diagnostics");
+                            });
+
+                            // 5. Classic Windows Caption Controls: Minimize, Restore, Close
+                            if flat_bar_icon_button(
+                                ui,
+                                BarIcon::Minimize,
+                                24.0,
+                                hover_light,
+                                "Minimize",
                             )
-                            .on_hover_text("Disconnect session")
                             .clicked()
+                            {
+                                actions.push(ViewerAction::Minimize);
+                            }
+
+                            if flat_bar_icon_button(
+                                ui,
+                                BarIcon::Restore,
+                                24.0,
+                                hover_light,
+                                "Restore Down (Ctrl+Alt+Enter)",
+                            )
+                            .clicked()
+                            {
+                                actions.push(ViewerAction::ToggleFullscreen);
+                            }
+                        }
+
+                        // Close / Disconnect button (always accessible even when shrunk)
+                        if flat_bar_icon_button(
+                            ui,
+                            BarIcon::Close,
+                            24.0,
+                            hover_close,
+                            "Disconnect session",
+                        )
+                        .clicked()
                         {
                             actions.push(ViewerAction::Disconnect);
                         }
@@ -426,7 +766,8 @@ fn render_floating_connection_bar(
                 });
         });
 
-    area_resp.response.hovered()
+    session.bar_last_width = area_resp.response.rect.width().max(80.0);
+    area_resp.response.contains_pointer() || dragging_bar || menu_open
 }
 
 fn render_status_overlay(
@@ -545,16 +886,21 @@ fn forward_session_input(
                     session.send_mouse_button(mb, pressed);
                 }
             }
-            egui::Event::MouseWheel { delta, .. } => {
-                if delta.y.abs() > 0.01 {
-                    let units =
-                        (delta.y.signum() * (delta.y.abs() / 24.0).clamp(1.0, 6.0)).round() as i16;
-                    session.send_wheel(false, units);
+            egui::Event::MouseWheel { unit, delta, .. } => {
+                // Convert egui scroll deltas into native Windows RDP WHEEL_DELTA units (120 per notch).
+                // On Windows, winit divides WM_MOUSEWHEEL by 120.0 -> LineDelta, so `* 120.0`
+                // restores the exact 1:1 native mouse wheel and Precision Touchpad delta!
+                let scale = match unit {
+                    egui::MouseWheelUnit::Line => 120.0,
+                    egui::MouseWheelUnit::Point => 4.0,
+                    egui::MouseWheelUnit::Page => 240.0,
+                };
+                if delta.y.abs() > 1e-4 {
+                    session.send_wheel_fractional(false, delta.y * scale);
                 }
-                if delta.x.abs() > 0.01 {
-                    let units =
-                        (delta.x.signum() * (delta.x.abs() / 24.0).clamp(1.0, 6.0)).round() as i16;
-                    session.send_wheel(true, units);
+                if delta.x.abs() > 1e-4 {
+                    // Windows RDP horizontal wheel uses positive = right, opposite of winit/egui delta.x
+                    session.send_wheel_fractional(true, -delta.x * scale);
                 }
             }
             egui::Event::Key {
