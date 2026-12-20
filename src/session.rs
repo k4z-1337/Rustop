@@ -1,0 +1,1090 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use chrono::Local;
+use ironrdp::client::config::{
+    AudioQualityMode, ClipboardType, Config, ConfigBuilder, Destination, DriveRedirection,
+    RemoteGuardMode, TransportKind,
+};
+use ironrdp::client::output_channel::output_channel;
+use ironrdp::client::rdp::{
+    AutoReconnectDecision, RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent,
+};
+use ironrdp::cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
+use ironrdp::graphics::pointer::DecodedPointer;
+use ironrdp::input::{Database, MouseButton, MousePosition, Operation, WheelRotations};
+use ironrdp::pdu::gcc::ConnectionType;
+use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::rdp::client_info::PerformanceFlags;
+use ironrdp_tls::CertificateValidation;
+use tokio::sync::oneshot;
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
+
+use crate::certs::{CertificateInfo, TrustedCertStore};
+use crate::keymap::HeldModifiers;
+use crate::profile::{
+    AudioPlaybackSetting, AudioQualitySetting, ConnectionProfile, ConnectionSpeed,
+    DriveRedirectMode, GatewayMode, ProfileStore, RemoteGuardSetting, ScalingMode, ServerAuthLevel,
+};
+
+/// Runtime credentials supplied for a single session (never persisted in profiles).
+#[derive(Debug, Clone, Default)]
+pub struct SessionCredentials {
+    pub rdp_password: String,
+    pub gateway_password: String,
+}
+
+/// Decision returned by the user in the interactive Certificate Trust modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertTrustDecision {
+    Reject,
+    TrustOnce,
+    TrustAlways,
+}
+
+/// Interactive certificate verification request sent from the TLS handshake to the UI.
+pub struct CertTrustPrompt {
+    pub session_id: Uuid,
+    pub info: CertificateInfo,
+    /// Present if this endpoint previously had a *different* pinned fingerprint (possible MITM!).
+    pub previous_fingerprint: Option<String>,
+    pub responder: std::sync::mpsc::SyncSender<CertTrustDecision>,
+}
+
+/// Live connection lifecycle state displayed in session tabs & overlays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionState {
+    Connecting,
+    Authenticating,
+    Connected,
+    Reconnecting { attempt: u32, max_attempts: u32 },
+    Disconnected(String),
+    Failed(String),
+}
+
+impl SessionState {
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self,
+            Self::Connecting | Self::Authenticating | Self::Connected | Self::Reconnecting { .. }
+        )
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Connecting => "Connecting...".to_owned(),
+            Self::Authenticating => "Authenticating...".to_owned(),
+            Self::Connected => "Connected".to_owned(),
+            Self::Reconnecting {
+                attempt,
+                max_attempts,
+            } => format!("Reconnecting ({attempt}/{max_attempts})..."),
+            Self::Disconnected(reason) => format!("Disconnected: {reason}"),
+            Self::Failed(err) => format!("Failed: {err}"),
+        }
+    }
+}
+
+/// Remote cursor state reported by the RDP server.
+#[derive(Debug, Clone)]
+pub enum RemotePointer {
+    Default,
+    Hidden,
+    Bitmap(Arc<DecodedPointer>),
+}
+
+/// Live session telemetry (network quality, security flags, FPS, resolution).
+#[derive(Debug, Clone, Default)]
+pub struct SessionTelemetry {
+    pub tls_active: bool,
+    pub kerberos_active: bool,
+    pub nla_requested: bool,
+    pub base_rtt_ms: Option<u32>,
+    pub average_rtt_ms: Option<u32>,
+    pub bandwidth_kbps: Option<u32>,
+    pub frames_received: u64,
+    pub fps: f32,
+    pub remote_session_id: Option<u32>,
+    pub last_server_status: Option<String>,
+}
+
+/// Shared state updated by the background RDP task and read by the GUI renderer.
+pub struct SessionSharedState {
+    pub state: SessionState,
+    pub width: u16,
+    pub height: u16,
+    /// Tightly packed RGBA8 (`width * height * 4` bytes) ready for GPU texture upload.
+    pub rgba: Vec<u8>,
+    pub frame_generation: u64,
+    pub pointer: RemotePointer,
+    pub telemetry: SessionTelemetry,
+    pub logs: VecDeque<String>,
+    pub pending_reconnect: Option<oneshot::Sender<AutoReconnectDecision>>,
+}
+
+impl SessionSharedState {
+    fn new(width: u16, height: u16, nla_requested: bool) -> Self {
+        let len = usize::from(width) * usize::from(height) * 4;
+        Self {
+            state: SessionState::Connecting,
+            width,
+            height,
+            rgba: vec![0u8; len],
+            frame_generation: 0,
+            pointer: RemotePointer::Default,
+            telemetry: SessionTelemetry {
+                nla_requested,
+                ..Default::default()
+            },
+            logs: VecDeque::with_capacity(120),
+            pending_reconnect: None,
+        }
+    }
+
+    pub fn push_log(&mut self, msg: impl Into<String>) {
+        if self.logs.len() >= 120 {
+            self.logs.pop_front();
+        }
+        let ts = Local::now().format("%H:%M:%S");
+        self.logs.push_back(format!("[{ts}] {}", msg.into()));
+    }
+
+    fn apply_full_image(&mut self, width: u16, height: u16, pixels: &[u32]) {
+        let expected = usize::from(width) * usize::from(height);
+        if pixels.len() < expected {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.rgba.resize(expected * 4, 255);
+        for (dst, &px) in self
+            .rgba
+            .chunks_exact_mut(4)
+            .zip(pixels.iter().take(expected))
+        {
+            dst[0] = ((px >> 16) & 0xFF) as u8;
+            dst[1] = ((px >> 8) & 0xFF) as u8;
+            dst[2] = (px & 0xFF) as u8;
+            dst[3] = 255;
+        }
+        self.frame_generation = self.frame_generation.wrapping_add(1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_desktop_update(
+        &mut self,
+        full_width: u16,
+        full_height: u16,
+        left: u16,
+        top: u16,
+        right: u16,
+        bottom: u16,
+        pixels: &[u32],
+    ) {
+        let full_len = usize::from(full_width) * usize::from(full_height) * 4;
+        if self.width != full_width || self.height != full_height || self.rgba.len() != full_len {
+            self.width = full_width;
+            self.height = full_height;
+            self.rgba.clear();
+            self.rgba.resize(full_len, 255);
+        }
+
+        let reg_w = usize::from(right.saturating_sub(left)) + 1;
+        let reg_h = usize::from(bottom.saturating_sub(top)) + 1;
+        if pixels.len() < reg_w * reg_h {
+            return;
+        }
+        let full_w = usize::from(full_width);
+        let left_u = usize::from(left);
+        let top_u = usize::from(top);
+
+        for row in 0..reg_h {
+            let dst_row = top_u + row;
+            if dst_row >= usize::from(full_height) {
+                break;
+            }
+            let src_start = row * reg_w;
+            let dst_start = (dst_row * full_w + left_u) * 4;
+            let copy_cols = reg_w.min(full_w.saturating_sub(left_u));
+            for col in 0..copy_cols {
+                let px = pixels[src_start + col];
+                let idx = dst_start + col * 4;
+                self.rgba[idx] = ((px >> 16) & 0xFF) as u8;
+                self.rgba[idx + 1] = ((px >> 8) & 0xFF) as u8;
+                self.rgba[idx + 2] = (px & 0xFF) as u8;
+                self.rgba[idx + 3] = 255;
+            }
+        }
+        self.frame_generation = self.frame_generation.wrapping_add(1);
+    }
+}
+
+/// Bridges native OS clipboard events into `RdpInputSender`.
+#[derive(Clone, Debug)]
+struct RustopClipboardProxy {
+    tx: RdpInputSender,
+}
+
+impl ClipboardMessageProxy for RustopClipboardProxy {
+    fn send_clipboard_message(&self, message: ClipboardMessage) {
+        if self.tx.send_clipboard(message).is_err() {
+            debug!("Clipboard message dropped because RDP session is closed");
+        }
+    }
+}
+
+/// Builds a complete `ironrdp::client::config::Config` from a Rustop `ConnectionProfile`.
+/// Exported publicly so both the live app and loopback integration tests share identical logic.
+pub fn build_ironrdp_config(
+    profile: &ConnectionProfile,
+    creds: &SessionCredentials,
+    session_id: Uuid,
+    trusted_certs: Arc<Mutex<TrustedCertStore>>,
+    cert_prompt_tx: Option<std::sync::mpsc::Sender<CertTrustPrompt>>,
+    repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<Config> {
+    let (host, port) = profile.general.resolved_host_port();
+    if host.is_empty() {
+        bail!("Computer address cannot be empty");
+    }
+
+    let (username, domain) = profile.general.resolved_user_domain();
+    let effective_username = if username.is_empty() {
+        whoami::username().unwrap_or_else(|_| "User".to_owned())
+    } else {
+        username
+    };
+
+    let (width, height) = profile.display.sanitized_dimensions();
+    let client_name = whoami::hostname()
+        .unwrap_or_else(|_| "RUSTOP".to_owned())
+        .chars()
+        .take(15)
+        .collect::<String>();
+
+    let platform = if cfg!(target_os = "windows") {
+        MajorPlatformType::WINDOWS
+    } else if cfg!(target_os = "macos") {
+        MajorPlatformType::MACINTOSH
+    } else {
+        MajorPlatformType::UNIX
+    };
+
+    let mut builder = ConfigBuilder::new()
+        .with_destination(Destination::from_parts(host.clone(), port))
+        .with_username(effective_username.clone())
+        .with_password(creds.rdp_password.clone())
+        .with_client_name(client_name)
+        .with_client_build(19045)
+        .with_client_dir("C:\\Windows\\System32\\mstscax.dll")
+        .with_platform(platform)
+        .with_desktop_width(width)
+        .with_desktop_height(height)
+        .with_desktop_scale_factor(profile.display.scale_factor.clamp(100, 500))
+        .with_color_depth(profile.display.color_depth.bits())
+        .with_connection_type(map_connection_type(profile.experience.connection_speed))
+        .with_performance_flags(build_performance_flags(profile))
+        .with_graphics_pipeline(profile.experience.enable_gfx)
+        .with_compression(profile.experience.enable_compression)
+        .with_tls(profile.advanced.enable_tls)
+        .with_credssp(profile.advanced.enable_nla)
+        .with_administrative_session(profile.advanced.admin_session)
+        .with_restricted_admin(profile.advanced.restricted_admin)
+        .with_remote_guard_mode(map_remote_guard(profile.advanced.remote_guard))
+        .with_local_time_zone(true)
+        .with_server_pointer(true)
+        .with_connection_timeout(Duration::from_secs(
+            profile.advanced.connection_timeout_secs.clamp(5, 300),
+        ))
+        .with_clipboard(if profile.local_resources.redirect_clipboard {
+            ClipboardType::Enable
+        } else {
+            ClipboardType::Disable
+        });
+
+    if let Some(dom) = domain {
+        builder = builder.with_domain(dom);
+    }
+
+    // Persistent EGFX bitmap cache (classic mstsc.exe Experience setting)
+    if profile.experience.persistent_bitmap_caching {
+        let cache_dir = ProfileStore::cache_dir();
+        if std::fs::create_dir_all(&cache_dir).is_ok() {
+            let safe_host: String = host
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            builder = builder.with_egfx_persistent_cache(Some(
+                cache_dir.join(format!("egfx_{safe_host}_{port}.bin")),
+            ));
+        }
+    }
+
+    // Programs / Alternate Shell
+    if !profile.advanced.alternate_shell.trim().is_empty() {
+        builder = builder.with_alternate_shell(profile.advanced.alternate_shell.trim());
+    }
+    if !profile.advanced.shell_working_dir.trim().is_empty() {
+        builder = builder.with_work_dir(profile.advanced.shell_working_dir.trim());
+    }
+    if !profile.advanced.load_balance_info.trim().is_empty() {
+        builder = builder.with_load_balance_info(profile.advanced.load_balance_info.trim());
+    }
+
+    // Hyper-V VMConnect
+    #[cfg(feature = "vmconnect")]
+    if !profile.advanced.vm_id.trim().is_empty() {
+        builder = builder.with_vmconnect(profile.advanced.vm_id.trim());
+    }
+
+    // Audio playback & microphone capture
+    #[cfg(feature = "sound")]
+    {
+        let audio_mode = match profile.local_resources.audio_playback {
+            AudioPlaybackSetting::PlayOnThisComputer => ironrdp_cfg::AudioMode::RedirectToClient,
+            AudioPlaybackSetting::PlayOnRemoteComputer => ironrdp_cfg::AudioMode::PlayOnServer,
+            AudioPlaybackSetting::DoNotPlay => ironrdp_cfg::AudioMode::Disabled,
+        };
+        let quality = match profile.local_resources.audio_quality {
+            AudioQualitySetting::Dynamic => AudioQualityMode::Dynamic,
+            AudioQualitySetting::Medium => AudioQualityMode::Medium,
+            AudioQualitySetting::High => AudioQualityMode::High,
+        };
+        builder = builder
+            .with_audio_mode(audio_mode)
+            .with_audio_quality_mode(quality)
+            .with_sound(
+                profile.local_resources.audio_playback == AudioPlaybackSetting::PlayOnThisComputer,
+            )
+            .with_audio_capture(profile.local_resources.audio_recording);
+    }
+
+    // Device redirection (RDPDR)
+    let rdpdr_needed = profile.local_resources.redirect_printers
+        || profile.local_resources.redirect_smartcards
+        || profile.local_resources.redirect_ports
+        || profile.local_resources.redirect_drives_mode != DriveRedirectMode::None;
+    builder = builder
+        .with_rdpdr(rdpdr_needed)
+        .with_printers(profile.local_resources.redirect_printers)
+        .with_ports(profile.local_resources.redirect_ports)
+        .with_smartcard(profile.local_resources.redirect_smartcards);
+
+    match profile.local_resources.redirect_drives_mode {
+        DriveRedirectMode::None => {}
+        DriveRedirectMode::AllLocalDrives => {
+            builder = builder.with_drive_redirection(DriveRedirection::all());
+        }
+        DriveRedirectMode::DynamicDrives => {
+            builder =
+                builder.with_drive_redirection(DriveRedirection::default().with_dynamic(true));
+        }
+        DriveRedirectMode::CustomFolders => {}
+    }
+
+    // RD Gateway (MS-TSGU / MS-RPCH)
+    #[cfg(feature = "gateway")]
+    if profile.advanced.gateway.mode != GatewayMode::DoNotUse
+        && !profile.advanced.gateway.hostname.trim().is_empty()
+    {
+        let gw_endpoint = normalize_gateway_endpoint(&profile.advanced.gateway.hostname);
+        let prefer_direct = profile.advanced.gateway.bypass_local
+            || profile.advanced.gateway.mode == GatewayMode::AutoDetect;
+        let transport = if profile.advanced.gateway.use_rpch {
+            TransportKind::GatewayRpch {
+                endpoint: gw_endpoint,
+                prefer_direct,
+            }
+        } else {
+            TransportKind::Gateway {
+                endpoint: gw_endpoint,
+                prefer_direct,
+            }
+        };
+        builder = builder.with_transport(transport);
+        if profile.advanced.gateway.use_same_credentials {
+            builder = builder
+                .with_gateway_username(effective_username)
+                .with_gateway_password(creds.rdp_password.clone());
+        } else {
+            let gw_user = if profile.advanced.gateway.domain.trim().is_empty() {
+                profile.advanced.gateway.username.trim().to_owned()
+            } else {
+                format!(
+                    "{}\\{}",
+                    profile.advanced.gateway.domain.trim(),
+                    profile.advanced.gateway.username.trim()
+                )
+            };
+            builder = builder
+                .with_gateway_username(gw_user)
+                .with_gateway_password(creds.gateway_password.clone());
+        }
+    }
+
+    // Certificate validation policy (exact 1:1 mstsc.exe Server Authentication modes!)
+    match profile.advanced.server_auth_level {
+        ServerAuthLevel::ConnectWithoutWarning => {
+            builder = builder.with_certificate_validation(
+                CertificateValidation::DangerouslyAcceptInvalidCertificate,
+            );
+        }
+        ServerAuthLevel::DoNotConnect => {
+            builder = builder.with_certificate_validation(CertificateValidation::Strict);
+        }
+        ServerAuthLevel::WarnMe => {
+            builder = builder.with_certificate_validation(CertificateValidation::Strict);
+            let cert_callback: ironrdp_tls::CertificateValidationCallback =
+                Arc::new(move |der: &[u8], endpoint: &str, err_msg: &str| {
+                    let info = CertificateInfo::from_der(der, endpoint, err_msg);
+
+                    // 1. Check if this exact SHA-256 fingerprint is already TOFU-pinned
+                    let prev_fp = {
+                        let guard = trusted_certs.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_trusted(endpoint, &info.fingerprint_sha256) {
+                            return true;
+                        }
+                        guard.previous_fingerprint(endpoint).map(str::to_owned)
+                    };
+
+                    // 2. Ask the user via the interactive Rustop Certificate Trust modal
+                    let Some(prompt_tx) = &cert_prompt_tx else {
+                        return false;
+                    };
+                    let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
+                    if prompt_tx
+                        .send(CertTrustPrompt {
+                            session_id,
+                            info: info.clone(),
+                            previous_fingerprint: prev_fp,
+                            responder: resp_tx,
+                        })
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    if let Some(wake) = &repaint_cb {
+                        wake();
+                    }
+
+                    match resp_rx.recv() {
+                        Ok(CertTrustDecision::TrustOnce) => true,
+                        Ok(CertTrustDecision::TrustAlways) => {
+                            let mut guard = trusted_certs.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.trust(&info);
+                            let _ = guard.save_default();
+                            true
+                        }
+                        _ => false,
+                    }
+                });
+            builder = builder.with_certificate_validation_callback(cert_callback);
+        }
+    }
+
+    builder
+        .build()
+        .context("failed to build IronRDP client configuration")
+}
+
+/// Live handle to an active or connecting RDP session managed inside a Rustop tab.
+pub struct ActiveSession {
+    pub id: Uuid,
+    pub profile: ConnectionProfile,
+    pub title: String,
+    pub scaling_mode: ScalingMode,
+    pub show_connection_bar: bool,
+    pub pin_connection_bar: bool,
+    pub clipboard_enabled: bool,
+    pub input_sender: RdpInputSender,
+    pub shared: Arc<Mutex<SessionSharedState>>,
+    pub input_db: Database,
+    pub modifiers_held: HeldModifiers,
+    pub last_sent_resize: Option<(u16, u16, u32)>,
+    pub pending_resize: Option<((u16, u16, u32), Instant)>,
+    pub last_uploaded_gen: u64,
+    pub texture: Option<egui::TextureHandle>,
+    #[cfg(windows)]
+    _win_clipboard: Option<ironrdp_cliprdr_native::WinClipboard>,
+    #[cfg(windows)]
+    _drive_watcher: Option<ironrdp_rdpdr_native::LogicalDriveWatcher>,
+    #[cfg(target_os = "macos")]
+    mac_clipboard: Option<ironrdp_cliprdr_native::MacClipboard>,
+}
+
+impl ActiveSession {
+    /// Launches a new background IronRDP session and returns its live `ActiveSession` handle.
+    pub fn start(
+        profile: ConnectionProfile,
+        creds: SessionCredentials,
+        rt_handle: &tokio::runtime::Handle,
+        trusted_certs: Arc<Mutex<TrustedCertStore>>,
+        cert_prompt_tx: std::sync::mpsc::Sender<CertTrustPrompt>,
+        repaint_cb: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        let id = Uuid::new_v4();
+        let config = build_ironrdp_config(
+            &profile,
+            &creds,
+            id,
+            trusted_certs,
+            Some(cert_prompt_tx),
+            Some(Arc::clone(&repaint_cb)),
+        )?;
+
+        let (width, height) = profile.display.sanitized_dimensions();
+        let shared = Arc::new(Mutex::new(SessionSharedState::new(
+            width,
+            height,
+            profile.advanced.enable_nla,
+        )));
+        {
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.push_log(format!(
+                "Connecting to {} ({}x{}, {} bpp, NLA={})",
+                config.destination(),
+                width,
+                height,
+                profile.display.color_depth.bits(),
+                profile.advanced.enable_nla
+            ));
+        }
+
+        let (output_tx, mut output_rx) = output_channel(64);
+        let mut client = RdpClient::new(config, output_tx).with_desktop_updates();
+        if profile.experience.auto_reconnect && profile.experience.auto_reconnect_max_attempts > 0 {
+            client = client.with_auto_reconnect(profile.experience.auto_reconnect_max_attempts);
+        }
+
+        // Platform-native Clipboard integration
+        #[cfg(windows)]
+        let mut win_clipboard = None;
+        #[cfg(windows)]
+        if profile.local_resources.redirect_clipboard {
+            match ironrdp_cliprdr_native::WinClipboard::with_file_transfer(
+                RustopClipboardProxy {
+                    tx: client.input_sender(),
+                },
+                true,
+            ) {
+                Ok(cb) => {
+                    client = client.with_cliprdr_backend_factory(cb.backend_factory());
+                    win_clipboard = Some(cb);
+                }
+                Err(err) => {
+                    warn!(%err, "Windows clipboard initialization failed; continuing without clipboard");
+                    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    st.push_log(format!("Clipboard warning: {err}"));
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        let mut mac_clipboard = None;
+        #[cfg(target_os = "macos")]
+        if profile.local_resources.redirect_clipboard {
+            match ironrdp_cliprdr_native::MacClipboard::new(RustopClipboardProxy {
+                tx: client.input_sender(),
+            }) {
+                Ok(cb) => {
+                    client = client.with_cliprdr_backend_factory(cb.backend_factory());
+                    mac_clipboard = Some(cb);
+                }
+                Err(err) => {
+                    warn!(%err, "macOS clipboard initialization failed; continuing without clipboard");
+                }
+            }
+        }
+
+        // Windows-native RDPDR (Drives, Custom Folders, Printers, Smartcards, Serial/Parallel Ports)
+        #[cfg(windows)]
+        let drive_watcher = {
+            match attach_windows_rdpdr(&profile, client) {
+                Ok((updated_client, watcher)) => {
+                    client = updated_client;
+                    watcher
+                }
+                Err(err) => {
+                    warn!(%err, "Windows RDPDR attachment warning");
+                    return Err(err);
+                }
+            }
+        };
+
+        let input_sender = client.input_sender();
+
+        // Spawn output event consumer on Tokio runtime
+        let shared_out = Arc::clone(&shared);
+        let repaint_out = Arc::clone(&repaint_cb);
+        rt_handle.spawn(async move {
+            let mut fps_window_start = Instant::now();
+            let mut fps_frame_count: u32 = 0;
+
+            while let Some(event) = output_rx.recv().await {
+                let mut should_repaint = true;
+                match event {
+                    RdpOutputEvent::Authentication {
+                        certificate,
+                        kerberos,
+                    } => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.state = SessionState::Authenticating;
+                        st.telemetry.tls_active = certificate;
+                        st.telemetry.kerberos_active = kerberos;
+                        st.push_log(format!(
+                            "Authenticated (TLS={}, Kerberos={})",
+                            certificate, kerberos
+                        ));
+                    }
+                    RdpOutputEvent::Connected => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.state = SessionState::Connected;
+                        st.pending_reconnect = None;
+                        st.push_log("RDP session connected");
+                        info!("RDP session connected");
+                    }
+                    RdpOutputEvent::LoginComplete => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.push_log("Windows logon complete");
+                    }
+                    RdpOutputEvent::RemoteSessionId(sid) => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.telemetry.remote_session_id = Some(sid);
+                        st.push_log(format!("Remote session ID: {sid}"));
+                    }
+                    RdpOutputEvent::DesktopSize(size) => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.push_log(format!("Desktop resized to {}x{}", size.width, size.height));
+                    }
+                    RdpOutputEvent::Image {
+                        buffer,
+                        width,
+                        height,
+                    } => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.apply_full_image(width.get(), height.get(), &buffer);
+                        update_fps(&mut st, &mut fps_window_start, &mut fps_frame_count);
+                    }
+                    RdpOutputEvent::DesktopUpdate(update) => {
+                        let (buf, w, h, reg) = update.into_parts();
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.apply_desktop_update(
+                            w.get(),
+                            h.get(),
+                            reg.left,
+                            reg.top,
+                            reg.right,
+                            reg.bottom,
+                            &buf,
+                        );
+                        update_fps(&mut st, &mut fps_window_start, &mut fps_frame_count);
+                    }
+                    RdpOutputEvent::PointerDefault => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pointer = RemotePointer::Default;
+                    }
+                    RdpOutputEvent::PointerHidden => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pointer = RemotePointer::Hidden;
+                    }
+                    RdpOutputEvent::PointerBitmap(ptr) => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pointer = RemotePointer::Bitmap(ptr);
+                    }
+                    RdpOutputEvent::NetworkCharacteristics {
+                        base_rtt_ms,
+                        bandwidth_kbps,
+                        average_rtt_ms,
+                    } => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.telemetry.base_rtt_ms = base_rtt_ms;
+                        st.telemetry.bandwidth_kbps = bandwidth_kbps;
+                        st.telemetry.average_rtt_ms = Some(average_rtt_ms);
+                    }
+                    RdpOutputEvent::ServerStatus(status) => {
+                        let desc = status.description().unwrap_or("Status update").to_owned();
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.telemetry.last_server_status = Some(desc.clone());
+                        st.push_log(format!("Server status: {desc}"));
+                    }
+                    RdpOutputEvent::ServerRedirected { target } => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.push_log(format!("Server redirected connection to {target}"));
+                    }
+                    RdpOutputEvent::AutoReconnecting {
+                        attempt,
+                        maximum_attempts,
+                        response,
+                        ..
+                    } => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.state = SessionState::Reconnecting {
+                            attempt,
+                            max_attempts: maximum_attempts,
+                        };
+                        st.push_log(format!(
+                            "Connection lost — auto-reconnecting (attempt {attempt}/{maximum_attempts})..."
+                        ));
+                        // Automatically continue unless the user clicks Cancel on the overlay
+                        // (wait briefly or immediately approve so reconnect is fast like mstsc.exe)
+                        let _ = response.send(AutoReconnectDecision::Continue);
+                    }
+                    RdpOutputEvent::AutoReconnected => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.state = SessionState::Connected;
+                        st.push_log("Auto-reconnect succeeded");
+                    }
+                    RdpOutputEvent::LogonError(info) => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.push_log(format!("Logon notice: {info:?}"));
+                    }
+                    RdpOutputEvent::ConnectionFailure(err) => {
+                        let msg = err.report().to_string();
+                        error!(%msg, "RDP connection failure");
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.state = SessionState::Failed(msg.clone());
+                        st.push_log(format!("Connection failed: {msg}"));
+                    }
+                    RdpOutputEvent::Terminated(res) => {
+                        let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        match res {
+                            Ok(reason) => {
+                                let msg = format!("{reason}");
+                                st.state = SessionState::Disconnected(msg.clone());
+                                st.push_log(format!("Session ended: {msg}"));
+                            }
+                            Err(err) => {
+                                let msg = err.report().to_string();
+                                if !matches!(st.state, SessionState::Failed(_)) {
+                                    st.state = SessionState::Disconnected(msg.clone());
+                                }
+                                st.push_log(format!("Session terminated: {msg}"));
+                            }
+                        }
+                    }
+                    _ => {
+                        should_repaint = false;
+                    }
+                }
+                if should_repaint {
+                    repaint_out();
+                }
+            }
+        });
+
+        // Spawn IronRDP network driver on a dedicated lightweight thread with its own Tokio runtime
+        // (RdpClient::run holds thread-local timers / platform state that are intentionally !Send).
+        let shared_thread = Arc::clone(&shared);
+        let repaint_thread = Arc::clone(&repaint_cb);
+        std::thread::Builder::new()
+            .name(format!("rustop-rdp-{id}"))
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(session_rt) => {
+                        session_rt.block_on(client.run());
+                    }
+                    Err(err) => {
+                        error!(%err, "Failed to create RDP session Tokio runtime");
+                        let mut st = shared_thread.lock().unwrap_or_else(|e| e.into_inner());
+                        st.state = SessionState::Failed(format!("Runtime error: {err}"));
+                        repaint_thread();
+                    }
+                }
+            })
+            .context("failed to spawn RDP session thread")?;
+
+        let title = profile.display_title();
+        let scaling_mode = profile.display.scaling_mode;
+        let show_connection_bar = profile.display.display_connection_bar;
+        let pin_connection_bar = profile.display.pin_connection_bar;
+        let clipboard_enabled = profile.local_resources.redirect_clipboard;
+
+        Ok(Self {
+            id,
+            profile,
+            title,
+            scaling_mode,
+            show_connection_bar,
+            pin_connection_bar,
+            clipboard_enabled,
+            input_sender,
+            shared,
+            input_db: Database::new(),
+            modifiers_held: HeldModifiers::default(),
+            last_sent_resize: Some((width, height, 100)),
+            pending_resize: None,
+            last_uploaded_gen: 0,
+            texture: None,
+            #[cfg(windows)]
+            _win_clipboard: win_clipboard,
+            #[cfg(windows)]
+            _drive_watcher: drive_watcher,
+            #[cfg(target_os = "macos")]
+            mac_clipboard,
+        })
+    }
+
+    /// Polls platform-specific main-thread hooks (macOS NSPasteboard polling).
+    pub fn poll_platform_hooks(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(cb) = &mut self.mac_clipboard {
+            cb.poll();
+        }
+    }
+
+    /// Sends one or more `ironrdp::input::Operation`s through the input state database.
+    pub fn send_operations<I>(&mut self, ops: I)
+    where
+        I: IntoIterator<Item = Operation>,
+    {
+        let fast_path = self.input_db.apply(ops);
+        if !fast_path.is_empty() {
+            let _ = self
+                .input_sender
+                .try_send(RdpInputEvent::FastPath(fast_path));
+        }
+    }
+
+    pub fn send_mouse_move(&mut self, x: u16, y: u16) {
+        self.send_operations([Operation::MouseMove(MousePosition { x, y })]);
+    }
+
+    pub fn send_mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        let op = if pressed {
+            Operation::MouseButtonPressed(button)
+        } else {
+            Operation::MouseButtonReleased(button)
+        };
+        self.send_operations([op]);
+    }
+
+    pub fn send_wheel(&mut self, horizontal: bool, steps: i16) {
+        if steps == 0 {
+            return;
+        }
+        self.send_operations([Operation::WheelRotations(WheelRotations {
+            is_vertical: !horizontal,
+            rotation_units: steps,
+        })]);
+    }
+
+    /// Releases every currently held key/button (called on focus loss to prevent stuck modifiers).
+    pub fn release_all_input(&mut self) {
+        let events = self.input_db.release_all();
+        self.modifiers_held.clear();
+        if !events.is_empty() {
+            let _ = self.input_sender.try_send(RdpInputEvent::FastPath(events));
+        }
+    }
+
+    /// Schedules a debounced MS-RDPEDISP dynamic resize so window dragging doesn't flood the server.
+    pub fn schedule_resize(&mut self, width: u16, height: u16, scale_factor: u32) {
+        let w = width.clamp(640, 8192) & !1;
+        let h = height.clamp(480, 8192);
+        let target = (w, h, scale_factor.clamp(100, 500));
+        if self.last_sent_resize == Some(target) {
+            return;
+        }
+        self.pending_resize = Some((target, Instant::now() + Duration::from_millis(280)));
+    }
+
+    /// Flushes a debounced resize once the user finishes dragging the window edge.
+    pub fn flush_pending_resize(&mut self) {
+        if let Some(((w, h, scale), deadline)) = self.pending_resize
+            && Instant::now() >= deadline
+        {
+            self.pending_resize = None;
+            if self.last_sent_resize != Some((w, h, scale)) {
+                let res = self.input_sender.try_send(RdpInputEvent::Resize {
+                    width: w,
+                    height: h,
+                    scale_factor: scale,
+                    physical_size: None,
+                });
+                if res.is_ok() {
+                    self.last_sent_resize = Some((w, h, scale));
+                }
+            }
+        }
+    }
+
+    /// Requests a graceful RDP disconnect.
+    pub fn disconnect(&mut self) {
+        self.release_all_input();
+        self.input_sender.request_graceful_close();
+        if let Ok(mut st) = self.shared.lock() {
+            if let Some(tx) = st.pending_reconnect.take() {
+                let _ = tx.send(AutoReconnectDecision::Stop);
+            }
+            if st.state.is_live() {
+                st.state = SessionState::Disconnected("Closed by user".to_owned());
+            }
+        }
+    }
+
+    /// Saves the current remote desktop framebuffer to a lossless PNG file.
+    pub fn save_screenshot(&self, path: &Path) -> Result<()> {
+        let (w, h, rgba) = {
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if st.width == 0 || st.height == 0 || st.rgba.is_empty() {
+                bail!("no frame available yet to capture");
+            }
+            (u32::from(st.width), u32::from(st.height), st.rgba.clone())
+        };
+        image::save_buffer(path, &rgba, w, h, image::ColorType::Rgba8)
+            .with_context(|| format!("failed to save screenshot to {}", path.display()))
+    }
+}
+
+fn update_fps(st: &mut SessionSharedState, window_start: &mut Instant, count: &mut u32) {
+    st.telemetry.frames_received = st.telemetry.frames_received.saturating_add(1);
+    *count = count.saturating_add(1);
+    let elapsed = window_start.elapsed().as_secs_f32();
+    if elapsed >= 0.75 {
+        st.telemetry.fps = (*count as f32) / elapsed;
+        *count = 0;
+        *window_start = Instant::now();
+    }
+}
+
+fn map_connection_type(speed: ConnectionSpeed) -> ConnectionType {
+    match speed {
+        ConnectionSpeed::Modem56k => ConnectionType::Modem,
+        ConnectionSpeed::LowSpeedBroadband => ConnectionType::BroadbandLow,
+        ConnectionSpeed::Satellite => ConnectionType::Satellite,
+        ConnectionSpeed::HighSpeedBroadband => ConnectionType::BroadbandHigh,
+        ConnectionSpeed::Wan => ConnectionType::Wan,
+        ConnectionSpeed::Lan => ConnectionType::Lan,
+        ConnectionSpeed::AutoDetect => ConnectionType::Autodetect,
+    }
+}
+
+fn build_performance_flags(profile: &ConnectionProfile) -> PerformanceFlags {
+    let mut flags = PerformanceFlags::default();
+    let exp = &profile.experience;
+    if !exp.desktop_background {
+        flags |= PerformanceFlags::DISABLE_WALLPAPER;
+    }
+    if !exp.show_window_drag {
+        flags |= PerformanceFlags::DISABLE_FULLWINDOWDRAG;
+    }
+    if !exp.menu_window_animation {
+        flags |= PerformanceFlags::DISABLE_MENUANIMATIONS;
+    }
+    if !exp.visual_styles {
+        flags |= PerformanceFlags::DISABLE_THEMING;
+    }
+    if exp.font_smoothing {
+        flags |= PerformanceFlags::ENABLE_FONT_SMOOTHING;
+    }
+    if exp.desktop_composition {
+        flags |= PerformanceFlags::ENABLE_DESKTOP_COMPOSITION;
+    }
+    flags
+}
+
+fn map_remote_guard(setting: RemoteGuardSetting) -> RemoteGuardMode {
+    match setting {
+        RemoteGuardSetting::Disabled => RemoteGuardMode::Disabled,
+        RemoteGuardSetting::Negotiate => RemoteGuardMode::Negotiate,
+        RemoteGuardSetting::KerberosOnly => RemoteGuardMode::Kerberos,
+        RemoteGuardSetting::NtlmOnly => RemoteGuardMode::Ntlm,
+    }
+}
+
+#[cfg(feature = "gateway")]
+fn normalize_gateway_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(':') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}:443")
+    }
+}
+
+#[cfg(windows)]
+fn attach_windows_rdpdr(
+    profile: &ConnectionProfile,
+    client: RdpClient,
+) -> Result<(RdpClient, Option<ironrdp_rdpdr_native::LogicalDriveWatcher>)> {
+    use ironrdp_daemon::drives::{logical_drive_factory, watch_logical_drives};
+    use ironrdp_rdpdr_native::{
+        FIRST_NAMED_DRIVE_DEVICE_ID, PortSelection, RedirectedDrive, WindowsPortRedirection,
+        WindowsPrinterRedirection, WindowsPrinterSelection, WindowsRdpdrBackendFactory,
+    };
+
+    let lr = &profile.local_resources;
+    let has_drives = lr.redirect_drives_mode != DriveRedirectMode::None;
+    if !lr.redirect_smartcards && !lr.redirect_printers && !lr.redirect_ports && !has_drives {
+        return Ok((client, None));
+    }
+
+    let mut named_drives = Vec::new();
+    if lr.redirect_drives_mode == DriveRedirectMode::CustomFolders {
+        for (idx, folder) in lr.shared_folders.iter().enumerate() {
+            if let Ok(canon) = std::fs::canonicalize(&folder.path)
+                && canon.is_dir()
+            {
+                let s = canon.to_string_lossy();
+                let clean_path = s
+                    .strip_prefix(r"\\?\")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or(canon);
+                let device_id = FIRST_NAMED_DRIVE_DEVICE_ID + idx as u32;
+                let share_name = if folder.name.trim().is_empty() {
+                    format!("Share{}", idx + 1)
+                } else {
+                    folder.name.trim().to_owned()
+                };
+                if let Ok(drive) = RedirectedDrive::new(device_id, &share_name, clean_path, false) {
+                    named_drives.push(drive);
+                }
+            }
+        }
+    }
+
+    let base_factory = WindowsRdpdrBackendFactory::from_drives(named_drives)
+        .context("invalid redirected drive configuration")?;
+    let drive_selection = match lr.redirect_drives_mode {
+        DriveRedirectMode::AllLocalDrives => DriveRedirection::all(),
+        DriveRedirectMode::DynamicDrives => DriveRedirection::default().with_dynamic(true),
+        DriveRedirectMode::None | DriveRedirectMode::CustomFolders => DriveRedirection::default(),
+    };
+    let (factory, watched_sel) = logical_drive_factory(Some(base_factory), drive_selection)?;
+    let factory = factory.context("failed to assemble Windows RDPDR drive factory")?;
+
+    let printers = if lr.redirect_printers {
+        WindowsPrinterRedirection::new(WindowsPrinterSelection::All)
+    } else {
+        WindowsPrinterRedirection::default()
+    };
+    let ports = if lr.redirect_ports {
+        WindowsPortRedirection {
+            serial: PortSelection::All,
+            parallel: PortSelection::All,
+        }
+    } else {
+        WindowsPortRedirection {
+            serial: PortSelection::None,
+            parallel: PortSelection::None,
+        }
+    };
+
+    let factory = factory
+        .with_smartcard(lr.redirect_smartcards)
+        .with_printer_redirection(printers)
+        .with_port_redirection(ports);
+
+    let watcher = watched_sel.and_then(|sel| watch_logical_drives(sel, client.input_sender()).ok());
+    Ok((
+        client.with_rdpdr_backend_factory(Box::new(factory)),
+        watcher,
+    ))
+}

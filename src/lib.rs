@@ -1,0 +1,13 @@
+pub mod certs;
+pub mod cli;
+pub mod credentials;
+pub mod keymap;
+pub mod profile;
+pub mod rdp_file;
+pub mod session;
+pub mod ui;
+pub mod wol;
+
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
