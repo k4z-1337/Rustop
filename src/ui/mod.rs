@@ -16,7 +16,7 @@ use crate::rdp_file::{export_rdp_file, import_rdp_file};
 use crate::session::{
     ActiveSession, CertTrustDecision, CertTrustPrompt, SessionCredentials, SessionState,
 };
-use crate::ui::launcher::{LauncherAction, LauncherState};
+use crate::ui::launcher::{COMPACT_SIZE, EXPANDED_SIZE, LauncherAction, LauncherState};
 use crate::ui::viewer::{ViewerAction, show_session_viewer};
 use crate::wol::{probe_tcp_latency, send_wake_on_lan};
 
@@ -36,7 +36,8 @@ struct PendingCredentialPrompt {
     needs_gateway_password: bool,
 }
 
-/// Top-level Rustop GUI application hosting the Launcher, multi-session RDP tabs, and security modals.
+/// Top-level Rustop GUI application hosting the classic mstsc-style Launcher,
+/// GPU-accelerated multi-session RDP tabs, and security dialogs.
 pub struct RustopApp {
     rt: tokio::runtime::Runtime,
     store: ProfileStore,
@@ -47,7 +48,7 @@ pub struct RustopApp {
     is_fullscreen: bool,
     show_diagnostics: bool,
     show_trusted_certs_modal: bool,
-    show_shortcuts_modal: bool,
+    show_help_modal: bool,
     public_mode: bool,
 
     // Interactive security & credential dialogs
@@ -123,7 +124,7 @@ impl RustopApp {
             is_fullscreen: false,
             show_diagnostics: false,
             show_trusted_certs_modal: false,
-            show_shortcuts_modal: false,
+            show_help_modal: false,
             public_mode: cli.public_mode,
             cert_prompt_tx,
             cert_prompt_rx,
@@ -133,6 +134,17 @@ impl RustopApp {
             ping_rx,
             startup_auto_connect,
         })
+    }
+
+    fn sync_launcher_window_size(&self, ctx: &egui::Context) {
+        if self.sessions.is_empty() && !self.is_fullscreen {
+            let sz = if self.launcher.show_options {
+                EXPANDED_SIZE
+            } else {
+                COMPACT_SIZE
+            };
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(sz[0], sz[1])));
+        }
     }
 
     fn initiate_connect(
@@ -145,7 +157,7 @@ impl RustopApp {
         let (host, _) = profile.general.resolved_host_port();
         if host.is_empty() {
             self.launcher.status_banner =
-                Some((false, "Please enter a computer address first.".to_owned()));
+                Some((false, "Enter a remote computer name first.".to_owned()));
             return;
         }
 
@@ -194,6 +206,7 @@ impl RustopApp {
         }
 
         let wants_fullscreen = profile.display.fullscreen;
+        let (w, h) = profile.display.sanitized_dimensions();
         let ctx_clone = ctx.clone();
         let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             ctx_clone.request_repaint();
@@ -209,13 +222,19 @@ impl RustopApp {
         ) {
             Ok(session) => {
                 let sid = session.id;
-                info!(%sid, title = %session.title, "Started Rustop RDP session");
+                let title = session.title.clone();
+                info!(%sid, %title, "Started Rustop RDP session");
                 self.sessions.push(session);
                 self.active_view = ActiveView::Session(sid);
                 self.launcher.status_banner = None;
-                if wants_fullscreen && !self.is_fullscreen {
+                ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — Rustop")));
+                if wants_fullscreen {
                     self.is_fullscreen = true;
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                } else {
+                    let win_w = f32::from(w).clamp(800.0, 1366.0);
+                    let win_h = (f32::from(h) + 34.0).clamp(540.0, 820.0);
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(win_w, win_h)));
                 }
             }
             Err(err) => {
@@ -233,12 +252,63 @@ impl RustopApp {
         if self.active_view == ActiveView::Session(sid) {
             if let Some(last) = self.sessions.last() {
                 self.active_view = ActiveView::Session(last.id);
+                ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} — Rustop", last.title)));
             } else {
                 self.active_view = ActiveView::Launcher;
+                ctx.send_viewport_cmd(ViewportCommand::Title("Rustop".to_owned()));
                 if self.is_fullscreen {
                     self.is_fullscreen = false;
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
                 }
+                self.sync_launcher_window_size(ctx);
+            }
+        }
+    }
+
+    fn save_current_profile(&mut self, create_new_if_different: bool) {
+        let mut p = self.launcher.draft.clone();
+        if create_new_if_different
+            && self.store.profiles.iter().any(|existing| {
+                existing.id == p.id && !existing.name.eq_ignore_ascii_case(p.name.trim())
+            })
+        {
+            p.id = Uuid::new_v4();
+            self.launcher.draft.id = p.id;
+        }
+        if p.name.trim().is_empty() {
+            p.name = p.display_title();
+        }
+        self.launcher.draft.name = p.name.clone();
+        self.store.upsert_profile(p.clone());
+
+        if p.general.save_credentials && !self.public_mode {
+            if !self.launcher.password_input.is_empty() {
+                match CredentialStore::set_rdp_password(p.id, &self.launcher.password_input) {
+                    Ok(()) => self.launcher.password_loaded_from_keyring = true,
+                    Err(err) => {
+                        self.launcher.status_banner = Some((
+                            false,
+                            format!("Profile saved, but OS Keyring failed: {err}"),
+                        ));
+                    }
+                }
+            }
+            if !self.launcher.gateway_password_input.is_empty() {
+                let _ = CredentialStore::set_gateway_password(
+                    p.id,
+                    &self.launcher.gateway_password_input,
+                );
+            }
+        }
+
+        match self.store.save_default() {
+            Ok(()) => {
+                self.launcher.status_banner =
+                    Some((true, format!("Saved profile '{}'.", p.display_title())));
+            }
+            Err(err) => {
+                self.launcher.status_banner =
+                    Some((false, format!("Failed to save profiles: {err}")));
             }
         }
     }
@@ -258,46 +328,8 @@ impl RustopApp {
                     }
                     self.initiate_connect(ctx, profile, pw, gw_pw);
                 }
-                LauncherAction::SaveProfile => {
-                    let mut p = self.launcher.draft.clone();
-                    if p.name.trim().is_empty() {
-                        p.name = p.display_title();
-                    }
-                    self.launcher.draft.name = p.name.clone();
-                    self.store.upsert_profile(p.clone());
-                    if p.general.save_credentials && !self.public_mode {
-                        if !self.launcher.password_input.is_empty() {
-                            match CredentialStore::set_rdp_password(
-                                p.id,
-                                &self.launcher.password_input,
-                            ) {
-                                Ok(()) => self.launcher.password_loaded_from_keyring = true,
-                                Err(err) => {
-                                    self.launcher.status_banner = Some((
-                                        false,
-                                        format!("Profile saved, but OS Keyring failed: {err}"),
-                                    ));
-                                }
-                            }
-                        }
-                        if !self.launcher.gateway_password_input.is_empty() {
-                            let _ = CredentialStore::set_gateway_password(
-                                p.id,
-                                &self.launcher.gateway_password_input,
-                            );
-                        }
-                    }
-                    match self.store.save_default() {
-                        Ok(()) => {
-                            self.launcher.status_banner =
-                                Some((true, format!("Saved profile '{}'.", p.display_title())));
-                        }
-                        Err(err) => {
-                            self.launcher.status_banner =
-                                Some((false, format!("Failed to save profiles: {err}")));
-                        }
-                    }
-                }
+                LauncherAction::SaveProfile => self.save_current_profile(false),
+                LauncherAction::SaveProfileAs => self.save_current_profile(true),
                 LauncherAction::NewProfile => {
                     self.launcher.draft = ConnectionProfile::default();
                     self.launcher.password_input.clear();
@@ -312,25 +344,6 @@ impl RustopApp {
                         self.launcher.ping_status = None;
                         self.launcher.status_banner = None;
                         load_keyring_passwords_into_launcher(&mut self.launcher);
-                    }
-                }
-                LauncherAction::ConnectProfile(id) => {
-                    if let Some(p) = self.store.profiles.iter().find(|p| p.id == id).cloned() {
-                        self.launcher.draft = p.clone();
-                        load_keyring_passwords_into_launcher(&mut self.launcher);
-                        let pw = self.launcher.password_input.clone();
-                        let gw_pw = self.launcher.gateway_password_input.clone();
-                        self.initiate_connect(ctx, p, pw, gw_pw);
-                    }
-                }
-                LauncherAction::DuplicateProfile(id) => {
-                    if let Some(p) = self.store.profiles.iter().find(|p| p.id == id).cloned() {
-                        let copy = p.duplicate();
-                        self.launcher.draft = copy.clone();
-                        self.launcher.password_input.clear();
-                        self.launcher.password_loaded_from_keyring = false;
-                        self.store.upsert_profile(copy);
-                        let _ = self.store.save_default();
                     }
                 }
                 LauncherAction::DeleteProfile(id) => {
@@ -369,11 +382,11 @@ impl RustopApp {
                                 self.launcher.password_input.clear();
                                 self.launcher.password_loaded_from_keyring = false;
                                 self.launcher.status_banner =
-                                    Some((true, format!("Imported .rdp settings for '{name}'.")));
+                                    Some((true, format!("Loaded .rdp settings for '{name}'.")));
                             }
                             Err(err) => {
                                 self.launcher.status_banner =
-                                    Some((false, format!("Import failed: {err}")));
+                                    Some((false, format!("Open failed: {err}")));
                             }
                         }
                     }
@@ -393,14 +406,12 @@ impl RustopApp {
                     {
                         match export_rdp_file(&self.launcher.draft, &path) {
                             Ok(()) => {
-                                self.launcher.status_banner = Some((
-                                    true,
-                                    format!("Exported .rdp file to {}", path.display()),
-                                ));
+                                self.launcher.status_banner =
+                                    Some((true, format!("Saved .rdp file to {}", path.display())));
                             }
                             Err(err) => {
                                 self.launcher.status_banner =
-                                    Some((false, format!("Export failed: {err}")));
+                                    Some((false, format!("Save failed: {err}")));
                             }
                         }
                     }
@@ -409,22 +420,17 @@ impl RustopApp {
                     let (host, port) = self.launcher.draft.general.resolved_host_port();
                     if host.is_empty() {
                         self.launcher.ping_status =
-                            Some((false, "Enter a computer address first.".to_owned()));
+                            Some((false, "Enter a computer first.".to_owned()));
                     } else {
-                        self.launcher.ping_status =
-                            Some((true, format!("Pinging {host}:{port}...")));
+                        self.launcher.ping_status = Some((true, "Pinging...".to_owned()));
                         let tx = self.ping_tx.clone();
                         let ctx_clone = ctx.clone();
                         std::thread::spawn(move || {
                             let res = match probe_tcp_latency(&host, port, Duration::from_secs(3)) {
-                                Ok(rtt) => (
-                                    true,
-                                    format!(
-                                        "✓ Reachable ({host}:{port}) — {:.1} ms",
-                                        rtt.as_secs_f64() * 1000.0
-                                    ),
-                                ),
-                                Err(err) => (false, format!("✕ {err}")),
+                                Ok(rtt) => {
+                                    (true, format!("OK ({:.1} ms)", rtt.as_secs_f64() * 1000.0))
+                                }
+                                Err(err) => (false, format!("{err}")),
                             };
                             let _ = tx.send(res);
                             ctx_clone.request_repaint();
@@ -437,7 +443,7 @@ impl RustopApp {
                             self.launcher.status_banner = Some((
                                 true,
                                 format!(
-                                    "Sent Wake-on-LAN magic packet to {}.",
+                                    "Sent Wake-on-LAN packet to {}.",
                                     self.launcher.draft.mac_address.trim()
                                 ),
                             ));
@@ -454,36 +460,43 @@ impl RustopApp {
                     self.launcher.password_input.clear();
                     self.launcher.gateway_password_input.clear();
                     self.launcher.password_loaded_from_keyring = false;
-                    self.launcher.status_banner = Some((
-                        true,
-                        "Removed saved credentials from OS Keyring.".to_owned(),
-                    ));
+                    self.launcher.status_banner =
+                        Some((true, "Removed saved credentials.".to_owned()));
+                }
+                LauncherAction::OpenHelp => {
+                    self.show_help_modal = true;
+                }
+                LauncherAction::OpenTrustedCerts => {
+                    self.show_trusted_certs_modal = true;
+                }
+                LauncherAction::ToggleOptions(_) => {
+                    self.sync_launcher_window_size(ctx);
                 }
             }
         }
     }
 
+    /// Only shown when 1+ active sessions exist (keeps the standalone Launcher 100% clean like mstsc.exe!).
     fn render_top_tab_bar(&mut self, ui: &mut egui::Ui) {
-        // Hide the outer tab bar when viewing a remote desktop in Full Screen mode for a pure 1:1 mstsc experience!
-        if self.is_fullscreen && matches!(self.active_view, ActiveView::Session(_)) {
+        if self.sessions.is_empty()
+            || (self.is_fullscreen && matches!(self.active_view, ActiveView::Session(_)))
+        {
             return;
         }
         let ctx = ui.ctx().clone();
 
         egui::Panel::top("rustop_top_bar")
-            .exact_size(34.0)
+            .exact_size(32.0)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Launcher tab
                     let on_launcher = self.active_view == ActiveView::Launcher;
                     if ui
-                        .selectable_label(on_launcher, RichText::new("⊞ Connections").strong())
+                        .selectable_label(on_launcher, RichText::new("+ Connect").strong())
                         .clicked()
                     {
                         self.active_view = ActiveView::Launcher;
                     }
 
-                    // Active session tabs
                     let mut to_close: Option<Uuid> = None;
                     let mut to_select: Option<Uuid> = None;
 
@@ -495,12 +508,12 @@ impl RustopApp {
                             .map(|st| st.state.clone())
                             .unwrap_or(SessionState::Connecting);
                         let dot_col = match state {
-                            SessionState::Connected => Color32::from_rgb(65, 200, 115),
+                            SessionState::Connected => Color32::from_rgb(55, 190, 105),
                             SessionState::Connecting
                             | SessionState::Authenticating
-                            | SessionState::Reconnecting { .. } => Color32::from_rgb(235, 185, 65),
+                            | SessionState::Reconnecting { .. } => Color32::from_rgb(230, 175, 55),
                             SessionState::Disconnected(_) | SessionState::Failed(_) => {
-                                Color32::from_rgb(225, 85, 85)
+                                Color32::from_rgb(220, 75, 75)
                             }
                         };
                         let active = self.active_view == ActiveView::Session(s.id);
@@ -509,11 +522,7 @@ impl RustopApp {
                             if ui.selectable_label(active, &s.title).clicked() {
                                 to_select = Some(s.id);
                             }
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Close session")
-                                .clicked()
-                            {
+                            if ui.small_button("×").clicked() {
                                 to_close = Some(s.id);
                             }
                         });
@@ -525,144 +534,76 @@ impl RustopApp {
                     if let Some(sid) = to_close {
                         self.close_session(&ctx, sid);
                     }
-
-                    // Right-side utility buttons
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("?")
-                            .on_hover_text("Keyboard shortcuts & About Rustop")
-                            .clicked()
-                        {
-                            self.show_shortcuts_modal = !self.show_shortcuts_modal;
-                        }
-                        if ui
-                            .small_button("Certs")
-                            .on_hover_text("Manage trusted server certificates (TOFU)")
-                            .clicked()
-                        {
-                            self.show_trusted_certs_modal = !self.show_trusted_certs_modal;
-                        }
-                        let theme_btn = match self.store.theme {
-                            ThemePreference::Dark => "Light",
-                            ThemePreference::Light => "Dark",
-                        };
-                        if ui
-                            .small_button(theme_btn)
-                            .on_hover_text("Switch Light / Dark theme")
-                            .clicked()
-                        {
-                            self.store.theme = match self.store.theme {
-                                ThemePreference::Dark => ThemePreference::Light,
-                                ThemePreference::Light => ThemePreference::Dark,
-                            };
-                            apply_theme(&ctx, self.store.theme);
-                            let _ = self.store.save_default();
-                        }
-                    });
                 });
             });
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
-        // 1. Interactive Certificate Trust Modal (exact mstsc.exe "Warn me" experience + SHA-256 TOFU)
+        // 1. Interactive Certificate Trust Modal (1:1 mstsc "Warn me" + SHA-256 TOFU)
         if let Some(prompt) = self.active_cert_prompt.take() {
             let mut decision: Option<CertTrustDecision> = None;
             let mitm_changed = prompt.previous_fingerprint.is_some();
 
             egui::Window::new(if mitm_changed {
-                "⚠ WARNING: Remote Certificate Changed!"
+                "WARNING: Remote Certificate Changed!"
             } else {
-                "Verify Remote Computer Certificate"
+                "Remote Desktop Connection — Certificate"
             })
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_max_width(470.0);
+                ui.set_max_width(430.0);
                 if mitm_changed {
                     Frame::new()
-                        .fill(Color32::from_rgb(150, 35, 35))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::same(10))
+                        .fill(Color32::from_rgb(165, 35, 35))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(
-                                    "The certificate presented by this server does NOT match the previously trusted fingerprint. This could indicate a certificate renewal or a Man-in-the-Middle attack.",
+                                    "The server certificate does NOT match the previously trusted fingerprint.",
                                 )
                                 .color(Color32::WHITE)
                                 .strong(),
                             );
                         });
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                 } else {
                     ui.label(
-                        "The identity of the remote computer cannot be automatically verified against your system CA store. Inspect the certificate before connecting:",
+                        "The identity of the remote computer cannot be verified. Do you want to connect anyway?",
                     );
                     ui.add_space(6.0);
                 }
 
                 egui::Grid::new("cert_info_grid")
                     .num_columns(2)
-                    .spacing([10.0, 6.0])
+                    .spacing([8.0, 4.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Endpoint:").strong());
+                        ui.label(RichText::new("Computer:").strong());
                         ui.monospace(&prompt.info.endpoint);
                         ui.end_row();
-
                         ui.label(RichText::new("Subject:").strong());
                         ui.label(&prompt.info.subject);
                         ui.end_row();
-
                         ui.label(RichText::new("Issuer:").strong());
                         ui.label(&prompt.info.issuer);
                         ui.end_row();
-
-                        ui.label(RichText::new("Valid:").strong());
-                        ui.label(format!(
-                            "{}  →  {}",
-                            prompt.info.not_before, prompt.info.not_after
-                        ));
-                        ui.end_row();
-
-                        ui.label(RichText::new("Reason:").strong());
-                        ui.label(&prompt.info.validation_error);
-                        ui.end_row();
-
                         ui.label(RichText::new("SHA-256:").strong());
-                        ui.monospace(RichText::new(&prompt.info.fingerprint_sha256).size(11.0));
+                        ui.monospace(RichText::new(&prompt.info.fingerprint_sha256).size(10.5));
                         ui.end_row();
-
-                        if let Some(prev) = &prompt.previous_fingerprint {
-                            ui.label(RichText::new("Previous SHA-256:").strong());
-                            ui.monospace(
-                                RichText::new(prev)
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(235, 110, 110)),
-                            );
-                            ui.end_row();
-                        }
                     });
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("No").clicked() {
                         decision = Some(CertTrustDecision::Reject);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Trust & Remember").color(Color32::WHITE).strong(),
-                                )
-                                .fill(Color32::from_rgb(36, 120, 224)),
-                            )
-                            .clicked()
-                        {
+                        if ui.button("Trust Always").clicked() {
                             decision = Some(CertTrustDecision::TrustAlways);
                         }
-                        if ui.button("Connect Once").clicked() {
+                        if ui.button("Yes (Once)").clicked() {
                             decision = Some(CertTrustDecision::TrustOnce);
                         }
                     });
@@ -676,38 +617,30 @@ impl RustopApp {
             }
         }
 
-        // 2. Interactive Credential Prompt Modal
+        // 2. Interactive Credential Prompt Modal (classic Windows Security prompt)
         if let Some(mut cred_prompt) = self.pending_cred_prompt.take() {
             let mut submit = false;
             let mut cancel = false;
 
-            egui::Window::new("Enter Your Credentials")
+            egui::Window::new("Enter your credentials")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_width(360.0);
+                    ui.set_width(330.0);
                     ui.label(format!(
                         "Connecting to {}",
                         cred_prompt.profile.general.display_address()
                     ));
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
                     egui::Grid::new("cred_prompt_grid")
                         .num_columns(2)
-                        .spacing([10.0, 8.0])
+                        .spacing([8.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("User name:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut cred_prompt.username)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.end_row();
-
-                            ui.label("Domain:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut cred_prompt.domain)
-                                    .hint_text("Optional")
                                     .desired_width(f32::INFINITY),
                             );
                             ui.end_row();
@@ -725,7 +658,7 @@ impl RustopApp {
                             ui.end_row();
 
                             if cred_prompt.needs_gateway_password {
-                                ui.label("Gateway password:");
+                                ui.label("Gateway pass:");
                                 ui.add(
                                     egui::TextEdit::singleline(&mut cred_prompt.gateway_password)
                                         .password(true)
@@ -737,27 +670,16 @@ impl RustopApp {
 
                     if !self.public_mode {
                         ui.add_space(4.0);
-                        ui.checkbox(
-                            &mut cred_prompt.save_to_keyring,
-                            "Remember my credentials in OS Keyring",
-                        );
+                        ui.checkbox(&mut cred_prompt.save_to_keyring, "Remember me");
                     }
 
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             cancel = true;
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("OK").color(Color32::WHITE).strong(),
-                                    )
-                                    .fill(Color32::from_rgb(36, 120, 224)),
-                                )
-                                .clicked()
-                            {
+                            if ui.button("OK").clicked() {
                                 submit = true;
                             }
                         });
@@ -797,10 +719,10 @@ impl RustopApp {
         // 3. Trusted Certificates Manager Modal
         if self.show_trusted_certs_modal {
             let mut open = true;
-            egui::Window::new("Trusted Server Certificates (TOFU)")
+            egui::Window::new("Trusted Server Certificates")
                 .open(&mut open)
                 .resizable(true)
-                .default_width(540.0)
+                .default_width(420.0)
                 .show(ctx, |ui| {
                     let mut revoke_endpoint: Option<String> = None;
                     {
@@ -809,7 +731,7 @@ impl RustopApp {
                             ui.label(RichText::new("No pinned server certificates yet.").weak());
                         } else {
                             egui::ScrollArea::vertical()
-                                .max_height(300.0)
+                                .max_height(220.0)
                                 .show(ui, |ui| {
                                     for entry in guard.entries.values() {
                                         Frame::new()
@@ -817,8 +739,8 @@ impl RustopApp {
                                                 1.0,
                                                 ui.visuals().widgets.noninteractive.bg_stroke.color,
                                             ))
-                                            .corner_radius(6.0)
-                                            .inner_margin(egui::Margin::same(8))
+                                            .corner_radius(4.0)
+                                            .inner_margin(egui::Margin::same(6))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.label(
@@ -834,12 +756,9 @@ impl RustopApp {
                                                         },
                                                     );
                                                 });
-                                                ui.label(
-                                                    RichText::new(&entry.subject).small().weak(),
-                                                );
                                                 ui.monospace(
                                                     RichText::new(&entry.fingerprint_sha256)
-                                                        .size(10.5),
+                                                        .size(10.0),
                                                 );
                                             });
                                         ui.add_space(4.0);
@@ -859,48 +778,64 @@ impl RustopApp {
             }
         }
 
-        // 4. Keyboard Shortcuts & About Modal
-        if self.show_shortcuts_modal {
+        // 4. Clean Help & Preferences Modal (Theme switch + Shortcuts + Trusted Certs)
+        if self.show_help_modal {
             let mut open = true;
-            egui::Window::new("About Rustop & Shortcuts")
+            egui::Window::new("Rustop Help")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_width(400.0);
-                    ui.label(RichText::new(format!("Rustop v{}", env!("CARGO_PKG_VERSION"))).strong().size(16.0));
+                    ui.set_width(360.0);
                     ui.label(
-                        "Fast, modern, pure-Rust cross-platform RDP client with classic Windows mstsc.exe parity.",
+                        RichText::new(format!("Rustop v{}", env!("CARGO_PKG_VERSION")))
+                            .strong()
+                            .size(14.0),
                     );
+                    ui.label("Simple, fast, cross-platform Rust Remote Desktop client.");
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Keyboard Shortcuts").strong());
-                    egui::Grid::new("shortcuts_grid")
-                        .num_columns(2)
-                        .spacing([14.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.monospace("Enter");
-                            ui.label("Connect from Launcher");
-                            ui.end_row();
-                            ui.monospace("Ctrl+Alt+Enter");
-                            ui.label("Toggle Full Screen in active session");
-                            ui.end_row();
-                            ui.monospace("Keys ▾ menu");
-                            ui.label("Send Ctrl+Alt+Del, Win, Alt+Tab, Task Manager");
-                            ui.end_row();
-                        });
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Appearance:");
+                        if ui
+                            .selectable_label(self.store.theme == ThemePreference::Light, "Light")
+                            .clicked()
+                        {
+                            self.store.theme = ThemePreference::Light;
+                            apply_theme(ctx, self.store.theme);
+                            let _ = self.store.save_default();
+                        }
+                        if ui
+                            .selectable_label(self.store.theme == ThemePreference::Dark, "Dark")
+                            .clicked()
+                        {
+                            self.store.theme = ThemePreference::Dark;
+                            apply_theme(ctx, self.store.theme);
+                            let _ = self.store.save_default();
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Shortcuts").strong());
+                    ui.label("• Enter: Connect");
+                    ui.label("• Ctrl+Alt+Enter: Toggle Full Screen");
+                    ui.label("• Keys ▾ bar: Send Ctrl+Alt+Del, Win, Alt+Tab");
+                    ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Classic mstsc.exe CLI supported: /v:host[:port] /f /w:W /h:H /admin /multimon /prompt /edit file.rdp")
+                        RichText::new("CLI: rustop /v:host[:port] /f /w:W /h:H /admin [file.rdp]")
                             .small()
                             .weak(),
                     );
+                    ui.add_space(8.0);
+                    if ui.button("Manage Trusted Certificates...").clicked() {
+                        self.show_trusted_certs_modal = true;
+                    }
                 });
             if !open {
-                self.show_shortcuts_modal = false;
+                self.show_help_modal = false;
             }
         }
     }
@@ -910,19 +845,16 @@ impl eframe::App for RustopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Drain async TCP ping updates
         while let Ok(res) = self.ping_rx.try_recv() {
             self.launcher.ping_status = Some(res);
         }
 
-        // Pull next interactive certificate trust prompt if none is currently displayed
         if self.active_cert_prompt.is_none()
             && let Ok(prompt) = self.cert_prompt_rx.try_recv()
         {
             self.active_cert_prompt = Some(prompt);
         }
 
-        // Trigger one-shot startup auto-connect for CLI launches (`rustop /v:...`, `rustop file.rdp`)
         if self.startup_auto_connect {
             self.startup_auto_connect = false;
             let profile = self.launcher.draft.clone();
@@ -1034,8 +966,19 @@ fn load_keyring_passwords_into_launcher(launcher: &mut LauncherState) {
 fn apply_theme(ctx: &egui::Context, pref: ThemePreference) {
     let mut visuals = match pref {
         ThemePreference::Dark => egui::Visuals::dark(),
-        ThemePreference::Light => egui::Visuals::light(),
+        ThemePreference::Light => {
+            let mut v = egui::Visuals::light();
+            v.panel_fill = Color32::from_rgb(240, 240, 240);
+            v.extreme_bg_color = Color32::WHITE;
+            v.widgets.inactive.bg_fill = Color32::from_rgb(251, 251, 251);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(251, 251, 251);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(198, 198, 198));
+            v.widgets.hovered.bg_fill = Color32::from_rgb(229, 241, 251);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(229, 241, 251);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0, 120, 215));
+            v
+        }
     };
-    visuals.selection.bg_fill = Color32::from_rgb(36, 120, 224);
+    visuals.selection.bg_fill = Color32::from_rgb(0, 120, 215);
     ctx.set_visuals(visuals);
 }

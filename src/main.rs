@@ -40,11 +40,16 @@ fn main() -> anyhow::Result<()> {
         let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Rustop")
+        .with_inner_size([476.0, 266.0])
+        .with_min_inner_size([460.0, 250.0]);
+    if let Some(icon) = rustop::assets::window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Rustop — Remote Desktop Connection")
-            .with_inner_size([920.0, 620.0])
-            .with_min_inner_size([560.0, 380.0]),
+        viewport,
         ..Default::default()
     };
 

@@ -801,8 +801,8 @@ impl ConnectionProfile {
 /// User interface theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemePreference {
-    #[default]
     Dark,
+    #[default]
     Light,
 }
 

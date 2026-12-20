@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/rustop_icon.png" alt="Rustop Icon" width="96" />
+</p>
+
 # Rustop
 
 **Rustop** (*Rust + Desktop*) is a fast, modern, cross-platform Remote Desktop Protocol (RDP) client written in pure Rust with **1:1 classic Windows `mstsc.exe` feature parity**, saved connection profiles, OS-native credential security, and modern quality-of-life upgrades — while keeping the interface simple, uncluttered, and instant to use.
