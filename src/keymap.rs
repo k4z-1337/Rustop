@@ -11,6 +11,9 @@ pub const SCANCODE_TAB: Scancode = Scancode::from_u8(false, 0x0F);
 pub const SCANCODE_ESC: Scancode = Scancode::from_u8(false, 0x01);
 pub const SCANCODE_F4: Scancode = Scancode::from_u8(false, 0x3E);
 pub const SCANCODE_PRINTSCREEN: Scancode = Scancode::from_u8(true, 0x37);
+pub const SCANCODE_X: Scancode = Scancode::from_u8(false, 0x2D);
+pub const SCANCODE_C: Scancode = Scancode::from_u8(false, 0x2E);
+pub const SCANCODE_V: Scancode = Scancode::from_u8(false, 0x2F);
 
 /// Tracks local modifier keys currently pressed in the remote session so we never leak stuck keys.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

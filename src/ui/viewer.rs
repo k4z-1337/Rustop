@@ -5,11 +5,13 @@ use egui::{
 use ironrdp::input::{MouseButton, Operation};
 
 use crate::keymap::{
+    SCANCODE_C, SCANCODE_LALT, SCANCODE_LCTRL, SCANCODE_LSHIFT, SCANCODE_V, SCANCODE_X,
     combo_alt_f4, combo_alt_tab, combo_ctrl_alt_del, combo_print_screen, combo_task_manager,
     combo_win_key, egui_key_to_scancode,
 };
 use crate::profile::{KeyboardHookMode, ScalingMode};
 use crate::session::{ActiveSession, RemotePointer, SessionState};
+use crate::win_hook::{HookCaptureMode, HookKeyEvent, SystemKeyboardHook};
 
 /// Actions emitted by an active RDP viewer back to `RustopApp`.
 pub enum ViewerAction {
@@ -23,12 +25,13 @@ pub enum ViewerAction {
     SaveScreenshot,
 }
 
-/// Renders the active RDP session canvas, floating connection bar, input forwarding, and optional diagnostics drawer.
+/// Renders the active RDP session canvas, flat fullscreen title bar, input forwarding, and optional diagnostics drawer.
 pub fn show_session_viewer(
     ui: &mut egui::Ui,
     session: &mut ActiveSession,
     is_fullscreen: bool,
     show_diagnostics: &mut bool,
+    kbd_hook: &SystemKeyboardHook,
 ) -> Vec<ViewerAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx().clone();
@@ -223,7 +226,32 @@ pub fn show_session_viewer(
 
             // Forward keyboard & mouse events to the remote host when connected and not interacting with bar/modals
             let modal_open = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx);
-            if state == SessionState::Connected && window_focused && !bar_hovered && !modal_open {
+            let canvas_active =
+                state == SessionState::Connected && window_focused && !bar_hovered && !modal_open;
+
+            // Synchronize the OS-level keyboard hook (Windows WH_KEYBOARD_LL) to match classic mstsc.exe:
+            // - Captures Alt+Tab, Win, Win+D/E/R/Tab, Alt+F4, Ctrl+Shift+Esc, Alt+Space, PrintScreen
+            //   when KeyboardHookMode permits (Fullscreen by default, or always if OnRemoteComputer).
+            // - Captures Ctrl+C/V/X clipboard shortcuts whenever the RDP canvas is focused so egui-winit
+            //   never swallows file/rich-object pastes or stalls native MS-RDPECLIP sync.
+            let desired_hook_mode = if !canvas_active {
+                HookCaptureMode::Off
+            } else {
+                let remote_os_combos = match session.profile.local_resources.keyboard_hook {
+                    KeyboardHookMode::OnRemoteComputer => true,
+                    KeyboardHookMode::OnlyWhenFullscreen => is_fullscreen,
+                    KeyboardHookMode::OnThisComputer => false,
+                };
+                if remote_os_combos {
+                    HookCaptureMode::FullRemoteShortcuts
+                } else {
+                    HookCaptureMode::ClipboardKeysOnly
+                }
+            };
+            kbd_hook.set_mode(desired_hook_mode);
+
+            let hook_events = kbd_hook.drain_events();
+            if canvas_active {
                 forward_session_input(
                     &ctx,
                     session,
@@ -231,6 +259,7 @@ pub fn show_session_viewer(
                     fb_w,
                     fb_h,
                     is_fullscreen,
+                    hook_events,
                     &mut actions,
                 );
             }
@@ -836,6 +865,7 @@ fn render_status_overlay(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forward_session_input(
     ctx: &egui::Context,
     session: &mut ActiveSession,
@@ -843,6 +873,7 @@ fn forward_session_input(
     fb_w: u16,
     fb_h: u16,
     is_fullscreen: bool,
+    hook_events: Vec<HookKeyEvent>,
     actions: &mut Vec<ViewerAction>,
 ) {
     let forward_win = match session.profile.local_resources.keyboard_hook {
@@ -853,12 +884,36 @@ fn forward_session_input(
 
     let (modifiers, raw_events) = ctx.input(|i| (i.modifiers, i.events.clone()));
 
-    // Synchronize modifier keys (Ctrl / Shift / Alt / Win)
+    // Synchronize modifier keys (Ctrl / Shift / Alt / Win) BEFORE draining OS hook events
+    // so rapid chords (e.g. fast Alt+Tab or Ctrl+V) aren't prematurely released on the same frame.
     let mod_ops = session
         .modifiers_held
         .sync_from_egui(modifiers, forward_win);
     if !mod_ops.is_empty() {
         session.send_operations(mod_ops);
+    }
+
+    // Forward OS-hook-captured shortcuts (Alt+Tab, Win / Win+*, Alt+F4, Ctrl+Shift+Esc, Ctrl+C/V/X)
+    for hev in hook_events {
+        let mut ops = Vec::with_capacity(4);
+        if hev.pressed {
+            if hev.ctrl_down && !session.modifiers_held.ctrl {
+                session.modifiers_held.ctrl = true;
+                ops.push(Operation::KeyPressed(SCANCODE_LCTRL));
+            }
+            if hev.shift_down && !session.modifiers_held.shift {
+                session.modifiers_held.shift = true;
+                ops.push(Operation::KeyPressed(SCANCODE_LSHIFT));
+            }
+            if hev.alt_down && !session.modifiers_held.alt {
+                session.modifiers_held.alt = true;
+                ops.push(Operation::KeyPressed(SCANCODE_LALT));
+            }
+            ops.push(Operation::KeyPressed(hev.scancode));
+        } else {
+            ops.push(Operation::KeyReleased(hev.scancode));
+        }
+        session.send_operations(ops);
     }
 
     for ev in raw_events {
@@ -925,6 +980,14 @@ fn forward_session_input(
                     session.send_operations([op]);
                 }
             }
+            // Cross-platform clipboard shortcut forwarding (handles egui-winit's Event::Copy/Cut/Paste
+            // interception on macOS/Linux and as a fallback on Windows so Ctrl+C/V/X and Cmd+C/V/X
+            // always reach the remote desktop!).
+            egui::Event::Copy => send_clipboard_shortcut(session, SCANCODE_C),
+            egui::Event::Cut => send_clipboard_shortcut(session, SCANCODE_X),
+            egui::Event::Paste(_) | egui::Event::PasteImage(_) => {
+                send_clipboard_shortcut(session, SCANCODE_V);
+            }
             egui::Event::Text(text) => {
                 // Forward non-ASCII / IME Unicode characters cleanly (ASCII is already sent via scancodes)
                 let unicode_ops: Vec<Operation> = text
@@ -943,6 +1006,20 @@ fn forward_session_input(
             }
             _ => {}
         }
+    }
+}
+
+fn send_clipboard_shortcut(session: &mut ActiveSession, key: ironrdp::input::Scancode) {
+    if session.modifiers_held.ctrl {
+        session.send_operations([Operation::KeyPressed(key), Operation::KeyReleased(key)]);
+    } else {
+        // e.g. macOS Cmd+C / Cmd+V / Cmd+X -> synthesize Ctrl+<key> on remote Windows host
+        session.send_operations([
+            Operation::KeyPressed(SCANCODE_LCTRL),
+            Operation::KeyPressed(key),
+            Operation::KeyReleased(key),
+            Operation::KeyReleased(SCANCODE_LCTRL),
+        ]);
     }
 }
 

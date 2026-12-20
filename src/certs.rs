@@ -73,9 +73,15 @@ pub struct TrustedCertificateEntry {
 }
 
 /// Trust-On-First-Use (TOFU) certificate store persisted in `trusted_certs.json`.
+///
+/// Instances constructed via `TrustedCertStore::default()` are purely in-memory
+/// (`storage_path = None`) so tests and ephemeral callers never touch the user's
+/// real `trusted_certs.json`. Use `load_default()` / `load_from()` for disk-backed stores.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrustedCertStore {
     pub entries: BTreeMap<String, TrustedCertificateEntry>,
+    #[serde(skip)]
+    storage_path: Option<PathBuf>,
 }
 
 impl TrustedCertStore {
@@ -84,17 +90,24 @@ impl TrustedCertStore {
     }
 
     pub fn load_default() -> Self {
-        Self::load_from(&Self::default_file_path()).unwrap_or_default()
+        let path = Self::default_file_path();
+        let mut store = Self::load_from(&path).unwrap_or_default();
+        store.storage_path = Some(path);
+        store
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok(Self {
+                entries: BTreeMap::new(),
+                storage_path: Some(path.to_path_buf()),
+            });
         }
         let text = fs::read_to_string(path)
             .with_context(|| format!("failed to read trusted certs {}", path.display()))?;
-        let store: Self = serde_json::from_str(&text)
+        let mut store: Self = serde_json::from_str(&text)
             .with_context(|| format!("failed to parse trusted certs {}", path.display()))?;
+        store.storage_path = Some(path.to_path_buf());
         Ok(store)
     }
 
@@ -102,12 +115,46 @@ impl TrustedCertStore {
         self.save_to(&Self::default_file_path())
     }
 
+    /// Saves only when this store is backed by a file path (no-op for in-memory test stores),
+    /// merging any newly trusted certificates added concurrently by another Rustop window.
+    pub fn save_if_backed(&mut self) -> Result<()> {
+        let Some(path) = self.storage_path.clone() else {
+            return Ok(());
+        };
+        if let Ok(disk) = Self::load_from(&path) {
+            for (k, v) in disk.entries {
+                self.entries.entry(k).or_insert(v);
+            }
+        }
+        self.save_to(&path)
+    }
+
+    /// Saves the exact current entries (respecting revocations) when backed by a file path.
+    pub fn save_exact_if_backed(&self) -> Result<()> {
+        let Some(path) = &self.storage_path else {
+            return Ok(());
+        };
+        self.save_to(path)
+    }
+
+    /// Reloads any newly trusted certificates from disk so multiple open Rustop windows stay in sync.
+    pub fn reload_merge(&mut self) {
+        let Some(path) = &self.storage_path else {
+            return;
+        };
+        if let Ok(disk) = Self::load_from(path) {
+            for (k, v) in disk.entries {
+                self.entries.entry(k).or_insert(v);
+            }
+        }
+    }
+
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let body = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
         fs::write(&tmp, body)?;
         fs::rename(&tmp, path)?;
         Ok(())
@@ -179,5 +226,47 @@ mod tests {
         store.save_to(&path).unwrap();
         let loaded = TrustedCertStore::load_from(&path).unwrap();
         assert!(loaded.is_trusted("rdp.lab.local:3389", &fp));
+    }
+
+    #[test]
+    fn backed_cert_store_merges_across_instances_and_in_memory_never_writes() {
+        let mut mem_only = TrustedCertStore::default();
+        let cert_a = CertificateInfo {
+            endpoint: "srv-a:3389".into(),
+            fingerprint_sha256: sha256_fingerprint(b"cert-a"),
+            subject: "CN=srv-a".into(),
+            issuer: "CN=srv-a".into(),
+            not_before: "2026-01-01".into(),
+            not_after: "2027-01-01".into(),
+            validation_error: "self-signed".into(),
+        };
+        let cert_b = CertificateInfo {
+            endpoint: "srv-b:3389".into(),
+            fingerprint_sha256: sha256_fingerprint(b"cert-b"),
+            subject: "CN=srv-b".into(),
+            issuer: "CN=srv-b".into(),
+            not_before: "2026-01-01".into(),
+            not_after: "2027-01-01".into(),
+            validation_error: "self-signed".into(),
+        };
+        mem_only.trust(&cert_a);
+        assert!(mem_only.save_if_backed().is_ok());
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("trusted_certs.json");
+        let mut win_a = TrustedCertStore::load_from(&path).unwrap();
+        let mut win_b = TrustedCertStore::load_from(&path).unwrap();
+
+        win_a.trust(&cert_a);
+        win_a.save_if_backed().unwrap();
+
+        // Second window trusts server B without wiping server A, and reloads server A cleanly
+        win_b.trust(&cert_b);
+        win_b.save_if_backed().unwrap();
+        assert!(win_b.is_trusted("srv-a:3389", &cert_a.fingerprint_sha256));
+        assert!(win_b.is_trusted("srv-b:3389", &cert_b.fingerprint_sha256));
+
+        win_a.reload_merge();
+        assert!(win_a.is_trusted("srv-b:3389", &cert_b.fingerprint_sha256));
     }
 }

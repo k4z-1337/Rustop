@@ -7,6 +7,7 @@ pub mod profile;
 pub mod rdp_file;
 pub mod session;
 pub mod ui;
+pub mod win_hook;
 pub mod wol;
 
 pub fn version() -> &'static str {

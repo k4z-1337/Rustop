@@ -45,6 +45,7 @@ impl OptionsTab {
 /// Actions emitted by the clean classic `mstsc.exe` Launcher UI back to `RustopApp`.
 pub enum LauncherAction {
     Connect,
+    ComputerChanged,
     SaveProfile,
     SaveProfileAs,
     NewProfile,
@@ -468,6 +469,9 @@ impl LauncherState {
                     .hint_text("Example: computer.fabrikam.com or 192.168.1.50")
                     .desired_width(text_w),
             );
+            if resp.changed() {
+                actions.push(LauncherAction::ComputerChanged);
+            }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 enter_pressed = true;
             }
@@ -502,16 +506,28 @@ impl LauncherState {
                     }
                 }
 
-                if !store.recent_computers.is_empty() {
+                let extra_recents: Vec<&String> = store
+                    .recent_computers
+                    .iter()
+                    .filter(|host| {
+                        !store.profiles.iter().any(|p| {
+                            p.general.computer.eq_ignore_ascii_case(host)
+                                || p.general.display_address().eq_ignore_ascii_case(host)
+                        })
+                    })
+                    .collect();
+
+                if !extra_recents.is_empty() {
                     if !store.profiles.is_empty() {
                         ui.add_space(4.0);
                         ui.separator();
                     }
                     ui.label(RichText::new("Recent Computers").small().strong().weak());
                     ui.separator();
-                    for host in &store.recent_computers {
+                    for host in extra_recents {
                         if ui.button(host).clicked() {
                             self.draft.general.computer = host.clone();
+                            actions.push(LauncherAction::ComputerChanged);
                             ui.close();
                         }
                     }

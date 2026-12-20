@@ -453,9 +453,10 @@ pub fn build_ironrdp_config(
                 Arc::new(move |der: &[u8], endpoint: &str, err_msg: &str| {
                     let info = CertificateInfo::from_der(der, endpoint, err_msg);
 
-                    // 1. Check if this exact SHA-256 fingerprint is already TOFU-pinned
+                    // 1. Sync with disk (in case another Rustop window trusted it) & check TOFU pin
                     let prev_fp = {
-                        let guard = trusted_certs.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = trusted_certs.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.reload_merge();
                         if guard.is_trusted(endpoint, &info.fingerprint_sha256) {
                             return true;
                         }
@@ -487,7 +488,9 @@ pub fn build_ironrdp_config(
                         Ok(CertTrustDecision::TrustAlways) => {
                             let mut guard = trusted_certs.lock().unwrap_or_else(|e| e.into_inner());
                             guard.trust(&info);
-                            let _ = guard.save_default();
+                            if let Err(err) = guard.save_if_backed() {
+                                error!(%err, "Failed to persist trusted server certificate");
+                            }
                             true
                         }
                         _ => false,

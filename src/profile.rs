@@ -887,7 +887,7 @@ impl ProfileStore {
                 .with_context(|| format!("failed to create config dir {}", parent.display()))?;
         }
         let body = toml::to_string_pretty(self).context("failed to serialize profiles")?;
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = path.with_extension(format!("{}.toml.tmp", std::process::id()));
         fs::write(&tmp, body)
             .with_context(|| format!("failed to write temp profiles file {}", tmp.display()))?;
         fs::rename(&tmp, path)
@@ -918,6 +918,28 @@ impl ProfileStore {
             .find(|p| p.name.eq_ignore_ascii_case(q) || p.general.computer.eq_ignore_ascii_case(q))
     }
 
+    /// Finds an existing profile matching a normalized `(host, port)` endpoint.
+    pub fn find_by_host_port(&self, host: &str, port: u16) -> Option<&ConnectionProfile> {
+        let target_host = host.trim();
+        if target_host.is_empty() {
+            return None;
+        }
+        self.profiles.iter().find(|p| {
+            let (h, prt) = p.general.resolved_host_port();
+            prt == port && h.eq_ignore_ascii_case(target_host)
+        })
+    }
+
+    /// Returns the most recently connected profile (classic `mstsc.exe` last-machine autofill),
+    /// falling back to the first saved profile if none have a `last_connected` timestamp yet.
+    pub fn last_connected_profile(&self) -> Option<&ConnectionProfile> {
+        self.profiles
+            .iter()
+            .filter(|p| p.last_connected.is_some())
+            .max_by_key(|p| p.last_connected)
+            .or_else(|| self.profiles.first())
+    }
+
     pub fn record_recent_computer(&mut self, computer: &str) {
         let trimmed = computer.trim();
         if trimmed.is_empty() {
@@ -927,6 +949,70 @@ impl ProfileStore {
             .retain(|c| !c.eq_ignore_ascii_case(trimmed));
         self.recent_computers.insert(0, trimmed.to_owned());
         self.recent_computers.truncate(20);
+    }
+
+    /// Records a connection attempt/success, auto-persisting the profile so startup autofill,
+    /// saved username, and OS Keyring "Remember me" credentials survive across restarts even
+    /// if the user never manually opened Options -> Save Profile.
+    ///
+    /// Returns the canonical profile `Uuid` stored in `self.profiles`.
+    pub fn record_connection(&mut self, profile: &ConnectionProfile) -> Uuid {
+        self.record_recent_computer(&profile.general.computer);
+        let (host, port) = profile.general.resolved_host_port();
+        if host.is_empty() {
+            return profile.id;
+        }
+
+        let now = Some(Utc::now());
+        if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
+            let preserved_name = if profile.name.trim().is_empty() {
+                existing.name.clone()
+            } else {
+                profile.name.clone()
+            };
+            let preserved_fav = existing.favorite || profile.favorite;
+            *existing = profile.clone();
+            existing.name = if preserved_name.trim().is_empty() {
+                existing.display_title()
+            } else {
+                preserved_name
+            };
+            existing.favorite = preserved_fav;
+            existing.last_connected = now;
+            return existing.id;
+        }
+
+        if let Some(existing) = self.profiles.iter_mut().find(|p| {
+            let (h, prt) = p.general.resolved_host_port();
+            prt == port && h.eq_ignore_ascii_case(&host)
+        }) {
+            let canonical_id = existing.id;
+            let preserved_name = if profile.name.trim().is_empty() {
+                existing.name.clone()
+            } else {
+                profile.name.clone()
+            };
+            let preserved_fav = existing.favorite || profile.favorite;
+            *existing = profile.clone();
+            existing.id = canonical_id;
+            existing.name = if preserved_name.trim().is_empty() {
+                existing.display_title()
+            } else {
+                preserved_name
+            };
+            existing.favorite = preserved_fav;
+            existing.last_connected = now;
+            return canonical_id;
+        }
+
+        let mut saved = profile.clone();
+        if saved.name.trim().is_empty() {
+            saved.name = saved.display_title();
+        }
+        saved.last_connected = now;
+        let id = saved.id;
+        self.profiles.push(saved);
+        id
     }
 
     pub fn mark_connected(&mut self, profile_id: Uuid, computer: &str) {
@@ -1010,5 +1096,39 @@ mod tests {
         assert_eq!(loaded.profiles[0].name, "Prod Jump Box");
         assert!(loaded.profiles[0].favorite);
         assert_eq!(loaded.recent_computers, vec!["jump.example.com:3399"]);
+    }
+
+    #[test]
+    fn record_connection_auto_persists_reuses_uuid_and_selects_most_recent() {
+        let mut store = ProfileStore::default();
+
+        let mut host_a = ConnectionProfile::default();
+        host_a.general.computer = "10.0.0.10".into();
+        host_a.general.username = "admin".into();
+        let id_a = store.record_connection(&host_a);
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.last_connected_profile().unwrap().id, id_a);
+
+        // Ensure a distinct timestamp for the second connection
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut host_b = ConnectionProfile::default();
+        host_b.general.computer = "10.0.0.20:3390".into();
+        host_b.general.username = "ops".into();
+        let id_b = store.record_connection(&host_b);
+        assert_eq!(store.profiles.len(), 2);
+        assert_eq!(store.last_connected_profile().unwrap().id, id_b);
+
+        // Connecting again to host A with a brand-new draft UUID must reuse id_a!
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut host_a_again = ConnectionProfile::default();
+        host_a_again.general.computer = "10.0.0.10".into();
+        host_a_again.general.username = "Administrator".into();
+        assert_ne!(host_a_again.id, id_a);
+        let resolved_id = store.record_connection(&host_a_again);
+        assert_eq!(resolved_id, id_a);
+        assert_eq!(store.profiles.len(), 2);
+        let last = store.last_connected_profile().unwrap();
+        assert_eq!(last.id, id_a);
+        assert_eq!(last.general.username, "Administrator");
     }
 }

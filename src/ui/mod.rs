@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egui::{Align, Color32, Frame, Layout, Margin, Pos2, RichText, Stroke, Vec2, ViewportCommand};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::certs::TrustedCertStore;
@@ -23,6 +23,7 @@ use crate::session::{
 };
 use crate::ui::launcher::{COMPACT_SIZE, EXPANDED_SIZE, LauncherAction, LauncherState};
 use crate::ui::viewer::{ViewerAction, show_session_viewer};
+use crate::win_hook::{HookCaptureMode, SystemKeyboardHook};
 use crate::wol::{probe_tcp_latency, send_wake_on_lan};
 
 const CRED_PROMPT_SIZE: [f32; 2] = [476.0, 325.0];
@@ -83,6 +84,9 @@ pub struct RustopApp {
 
     // One-shot startup auto-connect (for `rustop /v:...` or `rustop file.rdp`)
     startup_auto_connect: bool,
+
+    // OS-level low-level keyboard hook (Windows WH_KEYBOARD_LL) for 1:1 mstsc Alt+Tab, Win, & Ctrl+C/V forwarding
+    kbd_hook: SystemKeyboardHook,
 }
 
 impl RustopApp {
@@ -118,8 +122,22 @@ impl RustopApp {
                     startup_auto_connect = false;
                 }
             }
-        } else if let Some(first) = store.profiles.first() {
-            launcher.draft = first.clone();
+        } else if let Some(host_arg) = &cli.host {
+            // If CLI `/v:host[:port]` matches a saved profile, inherit its saved username & keyring ID
+            let mut probe = ConnectionProfile::default();
+            probe.general.computer = host_arg.clone();
+            if let Some(p) = cli.port {
+                probe.general.port = p;
+            }
+            let (h, p) = probe.general.resolved_host_port();
+            if let Some(found) = store.find_by_host_port(&h, p) {
+                launcher.draft = found.clone();
+            }
+        } else if let Some(last) = store.last_connected_profile() {
+            // Classic mstsc.exe startup behavior: autofill with your last connected machine!
+            launcher.draft = last.clone();
+        } else if let Some(recent_host) = store.recent_computers.first() {
+            launcher.draft.general.computer = recent_host.clone();
         }
 
         cli.apply_to_profile(&mut launcher.draft);
@@ -130,6 +148,7 @@ impl RustopApp {
 
         let (cert_prompt_tx, cert_prompt_rx) = std::sync::mpsc::channel();
         let (ping_tx, ping_rx) = std::sync::mpsc::channel();
+        let kbd_hook = SystemKeyboardHook::new(cc.egui_ctx.clone());
 
         Ok(Self {
             rt,
@@ -153,6 +172,7 @@ impl RustopApp {
             ping_tx,
             ping_rx,
             startup_auto_connect,
+            kbd_hook,
         })
     }
 
@@ -240,16 +260,26 @@ impl RustopApp {
     fn start_connecting_session(
         &mut self,
         ctx: &egui::Context,
-        profile: ConnectionProfile,
+        mut profile: ConnectionProfile,
         creds: SessionCredentials,
     ) {
         if let Some(mut old) = self.connecting_session.take() {
             old.disconnect();
         }
         if !self.public_mode {
-            self.store
-                .mark_connected(profile.id, &profile.general.computer);
-            let _ = self.store.save_default();
+            let canonical_id = self.store.record_connection(&profile);
+            profile.id = canonical_id;
+            if self.launcher.draft.general.resolved_host_port()
+                == profile.general.resolved_host_port()
+            {
+                self.launcher.draft.id = canonical_id;
+                self.launcher.draft.general.username = profile.general.username.clone();
+                self.launcher.draft.general.domain = profile.general.domain.clone();
+                self.launcher.draft.general.save_credentials = profile.general.save_credentials;
+            }
+            if let Err(err) = self.store.save_default() {
+                warn!(%err, "Failed to persist last-connected profile");
+            }
         }
 
         let ctx_clone = ctx.clone();
@@ -438,16 +468,74 @@ impl RustopApp {
         for action in actions {
             match action {
                 LauncherAction::Connect => {
-                    let profile = self.launcher.draft.clone();
+                    let mut profile = self.launcher.draft.clone();
+                    let (host, port) = profile.general.resolved_host_port();
+                    // Align with any existing saved profile for this host:port so keyring credentials match
+                    if !self.public_mode
+                        && let Some(existing) = self.store.find_by_host_port(&host, port)
+                    {
+                        profile.id = existing.id;
+                        self.launcher.draft.id = existing.id;
+                        if profile.general.username.trim().is_empty()
+                            && !existing.general.username.trim().is_empty()
+                        {
+                            profile.general.username = existing.general.username.clone();
+                            profile.general.domain = existing.general.domain.clone();
+                            self.launcher.draft.general.username =
+                                existing.general.username.clone();
+                            self.launcher.draft.general.domain = existing.general.domain.clone();
+                        }
+                        if self.launcher.password_input.is_empty()
+                            && let Some(saved_pw) = CredentialStore::get_rdp_password(existing.id)
+                        {
+                            self.launcher.password_input = saved_pw;
+                            self.launcher.password_loaded_from_keyring = true;
+                        }
+                    }
                     let pw = self.launcher.password_input.clone();
                     let gw_pw = self.launcher.gateway_password_input.clone();
                     if profile.general.save_credentials && !self.public_mode && !pw.is_empty() {
-                        let _ = CredentialStore::set_rdp_password(profile.id, &pw);
+                        if let Err(err) = CredentialStore::set_rdp_password(profile.id, &pw) {
+                            warn!(%err, "Failed to save RDP password to OS Keyring");
+                        } else {
+                            self.launcher.password_loaded_from_keyring = true;
+                        }
                     }
                     if profile.general.save_credentials && !self.public_mode && !gw_pw.is_empty() {
                         let _ = CredentialStore::set_gateway_password(profile.id, &gw_pw);
                     }
                     self.initiate_connect(ctx, profile, pw, gw_pw, None);
+                }
+                LauncherAction::ComputerChanged => {
+                    let typed_computer = self.launcher.draft.general.computer.clone();
+                    let (host, port) = self.launcher.draft.general.resolved_host_port();
+                    if let Some(matched) = self.store.find_by_host_port(&host, port).cloned() {
+                        if matched.id != self.launcher.draft.id {
+                            self.launcher.draft = matched;
+                            self.launcher.draft.general.computer = typed_computer;
+                            self.launcher.ping_status = None;
+                            self.launcher.status_banner = None;
+                            if !self.public_mode {
+                                load_keyring_passwords_into_launcher(&mut self.launcher);
+                            }
+                        }
+                    } else if self
+                        .store
+                        .profiles
+                        .iter()
+                        .any(|p| p.id == self.launcher.draft.id)
+                    {
+                        // User switched to a different host — detach from the previous profile
+                        // so saved credentials for the old host are never reused on the new host.
+                        self.launcher.draft.id = Uuid::new_v4();
+                        self.launcher.draft.name.clear();
+                        self.launcher.draft.general.username.clear();
+                        self.launcher.draft.general.domain.clear();
+                        self.launcher.password_input.clear();
+                        self.launcher.gateway_password_input.clear();
+                        self.launcher.password_loaded_from_keyring = false;
+                        self.launcher.ping_status = None;
+                    }
                 }
                 LauncherAction::SaveProfile => self.save_current_profile(false),
                 LauncherAction::SaveProfileAs => self.save_current_profile(true),
@@ -890,22 +978,57 @@ impl RustopApp {
             let mut profile = cred_prompt.profile;
             profile.general.username = cred_prompt.username.trim().to_owned();
             profile.general.domain = cred_prompt.domain.trim().to_owned();
-            if self.launcher.draft.id == profile.id {
+            profile.general.save_credentials = cred_prompt.save_to_keyring;
+
+            if !self.public_mode {
+                // Auto-persist the profile FIRST so its UUID is stable across restarts and
+                // matches the OS Keyring entry stored below!
+                let canonical_id = self.store.record_connection(&profile);
+                profile.id = canonical_id;
+                if let Err(err) = self.store.save_default() {
+                    warn!(%err, "Failed to save profile after credential prompt");
+                }
+
+                if cred_prompt.save_to_keyring {
+                    if let Err(err) =
+                        CredentialStore::set_rdp_password(profile.id, &cred_prompt.password)
+                    {
+                        warn!(%err, "Failed to save password to OS Keyring");
+                        self.launcher.status_banner = Some((
+                            false,
+                            format!("Could not save password to OS Keyring: {err}"),
+                        ));
+                    } else if self.launcher.draft.general.resolved_host_port()
+                        == profile.general.resolved_host_port()
+                    {
+                        self.launcher.draft.id = profile.id;
+                        self.launcher.draft.general.username = profile.general.username.clone();
+                        self.launcher.draft.general.domain = profile.general.domain.clone();
+                        self.launcher.draft.general.save_credentials = true;
+                        self.launcher.password_input = cred_prompt.password.clone();
+                        self.launcher.password_loaded_from_keyring =
+                            !cred_prompt.password.is_empty();
+                    }
+                    if !cred_prompt.gateway_password.is_empty() {
+                        let _ = CredentialStore::set_gateway_password(
+                            profile.id,
+                            &cred_prompt.gateway_password,
+                        );
+                    }
+                } else {
+                    CredentialStore::delete_all_for_profile(profile.id);
+                    if self.launcher.draft.id == profile.id {
+                        self.launcher.draft.general.username = profile.general.username.clone();
+                        self.launcher.draft.general.save_credentials = false;
+                        self.launcher.password_input.clear();
+                        self.launcher.gateway_password_input.clear();
+                        self.launcher.password_loaded_from_keyring = false;
+                    }
+                }
+            } else if self.launcher.draft.id == profile.id {
                 self.launcher.draft.general.username = profile.general.username.clone();
             }
-            if cred_prompt.save_to_keyring && !self.public_mode {
-                let _ = CredentialStore::set_rdp_password(profile.id, &cred_prompt.password);
-                if !cred_prompt.gateway_password.is_empty() {
-                    let _ = CredentialStore::set_gateway_password(
-                        profile.id,
-                        &cred_prompt.gateway_password,
-                    );
-                }
-                if self.launcher.draft.id == profile.id {
-                    self.launcher.password_input = cred_prompt.password.clone();
-                    self.launcher.password_loaded_from_keyring = true;
-                }
-            }
+
             self.start_connecting_session(
                 ctx,
                 profile,
@@ -1245,7 +1368,7 @@ impl RustopApp {
                         let mut guard =
                             self.trusted_certs.lock().unwrap_or_else(|e| e.into_inner());
                         guard.revoke(&ep);
-                        let _ = guard.save_default();
+                        let _ = guard.save_exact_if_backed();
                     }
                 });
             if !open {
@@ -1348,6 +1471,10 @@ impl eframe::App for RustopApp {
 
         match self.active_view {
             ActiveView::Launcher => {
+                // Ensure the OS keyboard hook is completely off in Launcher / Credential / Cert views
+                self.kbd_hook.set_mode(HookCaptureMode::Off);
+                let _ = self.kbd_hook.drain_events();
+
                 // Priority order inside the compact window (zero overlapping modals ever!):
                 // 1. Certificate Verification -> 2. Credential Prompt -> 3. Connecting Progress -> 4. Main Launcher
                 if self.active_cert_prompt.is_some() {
@@ -1364,13 +1491,23 @@ impl eframe::App for RustopApp {
             ActiveView::Session(sid) => {
                 let mut viewer_actions = Vec::new();
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                    let modal_active = self.show_help_modal || self.show_trusted_certs_modal;
+                    if modal_active {
+                        self.kbd_hook.set_mode(HookCaptureMode::Off);
+                        let _ = self.kbd_hook.drain_events();
+                    }
                     viewer_actions = show_session_viewer(
                         ui,
                         session,
                         self.is_fullscreen,
                         &mut self.show_diagnostics,
+                        &self.kbd_hook,
                     );
+                    if modal_active {
+                        self.kbd_hook.set_mode(HookCaptureMode::Off);
+                    }
                 } else {
+                    self.kbd_hook.set_mode(HookCaptureMode::Off);
                     self.active_view = ActiveView::Launcher;
                 }
 
@@ -1433,6 +1570,7 @@ impl eframe::App for RustopApp {
     }
 
     fn on_exit(&mut self) {
+        self.kbd_hook.set_mode(HookCaptureMode::Off);
         if let Some(mut s) = self.connecting_session.take() {
             s.disconnect();
         }
