@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Release (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            label: Windows x64
+            asset_prefix: rustop-windows-x86_64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            label: Linux x64
+            asset_prefix: rustop-linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            label: macOS Apple Silicon
+            asset_prefix: rustop-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake pkg-config \
+            libasound2-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libgtk-3-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libssl-dev
+
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows release assets
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item target/release/rustop.exe dist/stage/rustop.exe
+          Copy-Item README.md dist/stage/README.md
+          Copy-Item LICENSE-MIT dist/stage/LICENSE-MIT
+          Copy-Item target/release/rustop.exe "dist/${{ matrix.asset_prefix }}.exe"
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/${{ matrix.asset_prefix }}.zip" -Force
+
+      - name: Package Unix release archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/stage
+          cp target/release/rustop dist/stage/rustop
+          chmod +x dist/stage/rustop
+          cp README.md LICENSE-MIT dist/stage/
+          tar -czf "dist/${{ matrix.asset_prefix }}.tar.gz" -C dist/stage .
+
+      - name: Upload packaged release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_prefix }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: "Rustop ${{ steps.tag.outputs.name }}"
+          generate_release_notes: true
+          body: |
+            ## Downloads
+
+            | Platform | Download |
+            |---|---|
+            | **Windows (x64)** | `rustop-windows-x86_64.exe` (portable) or `rustop-windows-x86_64.zip` |
+            | **Linux (x64)** | `rustop-linux-x86_64.tar.gz` |
+            | **macOS (Apple Silicon)** | `rustop-macos-arm64.tar.gz` |
+
+            Verify downloads against `SHA256SUMS.txt`.
+          files: release-assets/*

@@ -10,6 +10,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/k4z-1337/Rustop/releases/latest">
+    <img src="https://img.shields.io/github/v/release/k4z-1337/Rustop?label=download&color=0078d7" alt="Latest Release" />
+  </a>
   <a href="https://github.com/k4z-1337/Rustop/actions/workflows/ci.yml">
     <img src="https://github.com/k4z-1337/Rustop/actions/workflows/ci.yml/badge.svg" alt="CI Build" />
   </a>
@@ -17,6 +20,18 @@
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-blue" alt="Platforms" />
   <img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green" alt="License" />
 </p>
+
+---
+
+## Download
+
+Grab the latest pre-built binary directly from [**GitHub Releases**](https://github.com/k4z-1337/Rustop/releases/latest):
+
+| Platform | File |
+|---|---|
+| **Windows (x64)** | `rustop-windows-x86_64.exe` (standalone) or `rustop-windows-x86_64.zip` |
+| **Linux (x64)** | `rustop-linux-x86_64.tar.gz` |
+| **macOS (Apple Silicon)** | `rustop-macos-arm64.tar.gz` |
 
 ---
 

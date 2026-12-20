@@ -40,6 +40,11 @@ jobs:
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libssl-dev
 
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: |
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

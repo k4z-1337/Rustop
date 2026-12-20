@@ -13,6 +13,7 @@ use ironrdp::client::output_channel::output_channel;
 use ironrdp::client::rdp::{
     AutoReconnectDecision, RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent,
 };
+#[cfg(any(windows, target_os = "macos"))]
 use ironrdp::cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
 use ironrdp::graphics::pointer::DecodedPointer;
 use ironrdp::input::{Database, MouseButton, MousePosition, Operation, WheelRotations};
@@ -21,7 +22,9 @@ use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp::pdu::rdp::client_info::PerformanceFlags;
 use ironrdp_tls::CertificateValidation;
 use tokio::sync::oneshot;
-use tracing::{debug, error, info, warn};
+#[cfg(any(windows, target_os = "macos"))]
+use tracing::warn;
+use tracing::{debug, error, info};
 use uuid::Uuid;
 
 use crate::certs::{CertificateInfo, TrustedCertStore};
@@ -224,11 +227,13 @@ impl SessionSharedState {
 }
 
 /// Bridges native OS clipboard events into `RdpInputSender`.
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Debug)]
 struct RustopClipboardProxy {
     tx: RdpInputSender,
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 impl ClipboardMessageProxy for RustopClipboardProxy {
     fn send_clipboard_message(&self, message: ClipboardMessage) {
         if self.tx.send_clipboard(message).is_err() {
