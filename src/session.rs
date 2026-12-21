@@ -100,6 +100,37 @@ pub enum RemotePointer {
     Bitmap(Arc<DecodedPointer>),
 }
 
+/// Cached client-side hardware cursor ready for zero-allocation `egui::Context::set_cursor_image`.
+/// Reusing the same `CustomCursorImage` keeps `Arc::as_ptr(&rgba)` identical across frames so
+/// `egui-winit` reuses the native OS hardware cursor without recreating it.
+#[derive(Clone, Default)]
+pub enum CachedCursorState {
+    #[default]
+    Default,
+    Hidden,
+    Custom(egui::CustomCursorImage),
+}
+
+/// Converts an IronRDP `DecodedPointer` (non-premultiplied RGBA8 from `PointerBitmapTarget::Accelerated`)
+/// into an `egui::CustomCursorImage` suitable for native OS hardware cursors.
+/// Returns `None` for invisible (`0x0`) or malformed pointer bitmaps.
+pub fn decoded_pointer_to_cursor_image(ptr: &DecodedPointer) -> Option<egui::CustomCursorImage> {
+    let w = ptr.width;
+    let h = ptr.height;
+    if w == 0 || h == 0 || w > 2048 || h > 2048 {
+        return None;
+    }
+    let expected_len = usize::from(w) * usize::from(h) * 4;
+    if ptr.bitmap_data.len() != expected_len {
+        return None;
+    }
+    Some(egui::CustomCursorImage {
+        rgba: Arc::from(ptr.bitmap_data.as_slice()),
+        size: [w, h],
+        hotspot: [ptr.hotspot_x.min(w - 1), ptr.hotspot_y.min(h - 1)],
+    })
+}
+
 /// Live session telemetry (network quality, security flags, FPS, resolution).
 #[derive(Debug, Clone, Default)]
 pub struct SessionTelemetry {
@@ -124,6 +155,7 @@ pub struct SessionSharedState {
     pub rgba: Vec<u8>,
     pub frame_generation: u64,
     pub pointer: RemotePointer,
+    pub pointer_generation: u64,
     pub telemetry: SessionTelemetry,
     pub logs: VecDeque<String>,
     pub pending_reconnect: Option<oneshot::Sender<AutoReconnectDecision>>,
@@ -139,6 +171,7 @@ impl SessionSharedState {
             rgba: vec![0u8; len],
             frame_generation: 0,
             pointer: RemotePointer::Default,
+            pointer_generation: 0,
             telemetry: SessionTelemetry {
                 nla_requested,
                 ..Default::default()
@@ -569,6 +602,8 @@ pub struct ActiveSession {
     pub pending_resize: Option<((u16, u16, u32), Instant)>,
     pub last_uploaded_gen: u64,
     pub texture: Option<egui::TextureHandle>,
+    pub last_pointer_gen: u64,
+    pub cached_cursor_state: CachedCursorState,
     #[cfg(windows)]
     _win_clipboard: Option<ironrdp_cliprdr_native::WinClipboard>,
     #[cfg(windows)]
@@ -747,14 +782,17 @@ impl ActiveSession {
                     RdpOutputEvent::PointerDefault => {
                         let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
                         st.pointer = RemotePointer::Default;
+                        st.pointer_generation = st.pointer_generation.wrapping_add(1);
                     }
                     RdpOutputEvent::PointerHidden => {
                         let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
                         st.pointer = RemotePointer::Hidden;
+                        st.pointer_generation = st.pointer_generation.wrapping_add(1);
                     }
                     RdpOutputEvent::PointerBitmap(ptr) => {
                         let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
                         st.pointer = RemotePointer::Bitmap(ptr);
+                        st.pointer_generation = st.pointer_generation.wrapping_add(1);
                     }
                     RdpOutputEvent::NetworkCharacteristics {
                         base_rtt_ms,
@@ -889,6 +927,8 @@ impl ActiveSession {
             pending_resize: None,
             last_uploaded_gen: 0,
             texture: None,
+            last_pointer_gen: 0,
+            cached_cursor_state: CachedCursorState::Default,
             #[cfg(windows)]
             _win_clipboard: win_clipboard,
             #[cfg(windows)]
@@ -1222,5 +1262,35 @@ mod tests {
         assert!(classify_auth_failure("STATUS_ACCOUNT_LOCKED_OUT").is_some());
         assert!(classify_auth_failure("0xc0000071").is_some());
         assert!(classify_auth_failure("TCP connection timed out").is_none());
+    }
+
+    #[test]
+    fn decoded_pointer_to_cursor_image_validates_and_clamps_hotspot() {
+        // Invisible 0x0 pointer -> None (treated as hidden)
+        let invisible = DecodedPointer::new_invisible();
+        assert!(decoded_pointer_to_cursor_image(&invisible).is_none());
+
+        // Valid 32x32 resize cursor with out-of-bounds hotspot gets clamped safely to 31
+        let ptr = DecodedPointer {
+            width: 32,
+            height: 32,
+            hotspot_x: 40,
+            hotspot_y: 16,
+            bitmap_data: vec![255u8; 32 * 32 * 4],
+        };
+        let img = decoded_pointer_to_cursor_image(&ptr).expect("valid cursor bitmap");
+        assert_eq!(img.size, [32, 32]);
+        assert_eq!(img.hotspot, [31, 16]);
+        assert_eq!(img.rgba.len(), 32 * 32 * 4);
+
+        // Truncated buffer is rejected safely instead of panicking in winit
+        let bad = DecodedPointer {
+            width: 32,
+            height: 32,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bitmap_data: vec![0u8; 10],
+        };
+        assert!(decoded_pointer_to_cursor_image(&bad).is_none());
     }
 }

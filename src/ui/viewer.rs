@@ -10,7 +10,9 @@ use crate::keymap::{
     combo_win_key, egui_key_to_scancode,
 };
 use crate::profile::{KeyboardHookMode, ScalingMode};
-use crate::session::{ActiveSession, RemotePointer, SessionState};
+use crate::session::{
+    ActiveSession, CachedCursorState, RemotePointer, SessionState, decoded_pointer_to_cursor_image,
+};
 use crate::win_hook::{HookCaptureMode, HookKeyEvent, SystemKeyboardHook};
 
 /// Actions emitted by an active RDP viewer back to `RustopApp`.
@@ -45,8 +47,8 @@ pub fn show_session_viewer(
         session.release_all_input();
     }
 
-    // Snapshot lightweight shared metadata & upload GPU texture only when a new frame arrived
-    let (state, fb_w, fb_h, telemetry, pointer_hidden, logs_snapshot) = {
+    // Snapshot lightweight shared metadata & upload GPU texture / hardware cursor only when changed
+    let (state, fb_w, fb_h, telemetry, logs_snapshot) = {
         let st = session.shared.lock().unwrap_or_else(|e| e.into_inner());
         let needs_upload = st.frame_generation != session.last_uploaded_gen
             && st.width > 0
@@ -71,6 +73,25 @@ pub fn show_session_viewer(
             session.last_uploaded_gen = st.frame_generation;
         }
 
+        // Refresh cached native OS hardware cursor only when the RDP server actually changed it
+        // (preserves `Arc::as_ptr` across frames so `egui-winit` reuses the native HCURSOR/NSCursor).
+        if st.pointer_generation != session.last_pointer_gen {
+            session.cached_cursor_state = match &st.pointer {
+                RemotePointer::Default => CachedCursorState::Default,
+                RemotePointer::Hidden => CachedCursorState::Hidden,
+                RemotePointer::Bitmap(ptr) => {
+                    if ptr.width == 0 || ptr.height == 0 {
+                        CachedCursorState::Hidden
+                    } else if let Some(img) = decoded_pointer_to_cursor_image(ptr) {
+                        CachedCursorState::Custom(img)
+                    } else {
+                        CachedCursorState::Default
+                    }
+                }
+            };
+            session.last_pointer_gen = st.pointer_generation;
+        }
+
         let logs = if *show_diagnostics {
             st.logs.iter().cloned().collect::<Vec<_>>()
         } else {
@@ -82,7 +103,6 @@ pub fn show_session_viewer(
             st.width,
             st.height,
             st.telemetry.clone(),
-            matches!(st.pointer, RemotePointer::Hidden),
             logs,
         )
     };
@@ -190,7 +210,7 @@ pub fn show_session_viewer(
                 });
                 drawn_rect
             } else {
-                let resp = ui.allocate_rect(panel_rect, Sense::click_and_drag());
+                let _resp = ui.allocate_rect(panel_rect, Sense::click_and_drag());
                 if let Some(tex) = &session.texture {
                     ui.painter().image(
                         tex.id(),
@@ -198,9 +218,6 @@ pub fn show_session_viewer(
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,
                     );
-                }
-                if resp.hovered() && pointer_hidden && state == SessionState::Connected {
-                    ctx.set_cursor_icon(CursorIcon::None);
                 }
                 canvas_rect
             };
@@ -228,6 +245,37 @@ pub fn show_session_viewer(
             let modal_open = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx);
             let canvas_active =
                 state == SessionState::Connected && window_focused && !bar_hovered && !modal_open;
+
+            // Apply the remote server's native OS hardware cursor (resize arrows, I-beam text,
+            // link hand, busy spinners, custom app cursors, or hidden) whenever hovering/dragging
+            // over the remote desktop canvas. Automatically reverts to normal OS cursors over the
+            // connection bar, tab strip, modals, or outer window borders.
+            let active_pointer_pos = ctx.input(|i| {
+                i.pointer.hover_pos().or_else(|| {
+                    i.pointer
+                        .any_down()
+                        .then(|| i.pointer.latest_pos())
+                        .flatten()
+                })
+            });
+            let pointer_over_canvas =
+                canvas_active && active_pointer_pos.is_some_and(|p| interact_rect.contains(p));
+            if pointer_over_canvas {
+                match &session.cached_cursor_state {
+                    CachedCursorState::Default => {
+                        ctx.set_cursor_image(None);
+                    }
+                    CachedCursorState::Hidden => {
+                        ctx.set_cursor_image(None);
+                        ctx.set_cursor_icon(CursorIcon::None);
+                    }
+                    CachedCursorState::Custom(img) => {
+                        ctx.set_cursor_image(Some(img.clone()));
+                    }
+                }
+            } else {
+                ctx.set_cursor_image(None);
+            }
 
             // Synchronize the OS-level keyboard hook (Windows WH_KEYBOARD_LL) to match classic mstsc.exe:
             // - Captures Alt+Tab, Win, Win+D/E/R/Tab, Alt+F4, Ctrl+Shift+Esc, Alt+Space, PrintScreen
