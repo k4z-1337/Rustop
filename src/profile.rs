@@ -821,6 +821,10 @@ pub struct ProfileStore {
     pub version: u32,
     pub theme: ThemePreference,
     pub show_profiles_sidebar: bool,
+    /// OS-level screen-capture / screenshare protection (hides/blacks out window in OBS/Discord/Zoom/screenshots).
+    pub protect_from_capture: bool,
+    /// Masks IP addresses, hostnames, and usernames in the UI (Streamer Mode).
+    pub mask_addresses: bool,
     pub recent_computers: Vec<String>,
     pub profiles: Vec<ConnectionProfile>,
 }
@@ -831,6 +835,8 @@ impl Default for ProfileStore {
             version: 1,
             theme: ThemePreference::Dark,
             show_profiles_sidebar: true,
+            protect_from_capture: false,
+            mask_addresses: false,
             recent_computers: Vec::new(),
             profiles: Vec::new(),
         }
@@ -1021,6 +1027,22 @@ impl ProfileStore {
             p.last_connected = Some(Utc::now());
         }
     }
+
+    /// Removes all saved profiles, recent computer history, and cached EGFX bitmap files
+    /// while preserving the user's UI appearance & privacy toggles.
+    pub fn clear_all_stored_connections(&mut self) {
+        self.profiles.clear();
+        self.recent_computers.clear();
+        let cache_dir = Self::cache_dir();
+        if let Ok(entries) = fs::read_dir(cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("bin") {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1130,5 +1152,14 @@ mod tests {
         let last = store.last_connected_profile().unwrap();
         assert_eq!(last.id, id_a);
         assert_eq!(last.general.username, "Administrator");
+
+        // Clearing stored connections wipes profiles & recents while keeping privacy toggles intact
+        store.protect_from_capture = true;
+        store.mask_addresses = true;
+        store.clear_all_stored_connections();
+        assert!(store.profiles.is_empty());
+        assert!(store.recent_computers.is_empty());
+        assert!(store.protect_from_capture);
+        assert!(store.mask_addresses);
     }
 }

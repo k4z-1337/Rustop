@@ -38,7 +38,7 @@ mod platform {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4, VK_INSERT, VK_LWIN,
-        VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_V, VK_X,
+        VK_MENU, VK_P, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_V, VK_X,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -139,8 +139,9 @@ mod platform {
         let alt = is_vk_down(VK_MENU.0) || (kb.flags.0 & LLKHF_ALTDOWN.0) != 0;
         let win_held = HOOK_WIN_HELD.load(Ordering::Relaxed);
 
-        // Always keep Ctrl+Alt+Enter (fullscreen toggle escape hatch) and Ctrl+Alt+Del local!
-        if ctrl && alt && (vk == VK_RETURN.0 || vk == VK_DELETE.0) {
+        // Always keep Ctrl+Alt+Enter (fullscreen toggle), Ctrl+Alt+P (capture shield toggle),
+        // and Ctrl+Alt+Del local!
+        if ctrl && alt && (vk == VK_RETURN.0 || vk == VK_P.0 || vk == VK_DELETE.0) {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 

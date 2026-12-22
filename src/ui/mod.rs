@@ -15,6 +15,7 @@ use crate::keymap::{
     combo_alt_f4, combo_alt_tab, combo_ctrl_alt_del, combo_print_screen, combo_task_manager,
     combo_win_key,
 };
+use crate::privacy::{apply_capture_protection, mask_host, safe_window_title};
 use crate::profile::{ConnectionProfile, ProfileStore, ScalingMode, ThemePreference};
 use crate::rdp_file::{export_rdp_file, import_rdp_file};
 use crate::session::{
@@ -65,7 +66,13 @@ pub struct RustopApp {
     show_diagnostics: bool,
     show_trusted_certs_modal: bool,
     show_help_modal: bool,
+    show_clear_data_confirm: bool,
     public_mode: bool,
+
+    // OS-level screen capture protection tracking (applied on startup, toggle, and fullscreen transitions)
+    last_applied_capture_protection: Option<bool>,
+    capture_reapply_frames: u8,
+    last_window_title: String,
 
     // Interactive security & credential steps
     cert_prompt_tx: std::sync::mpsc::Sender<CertTrustPrompt>,
@@ -149,6 +156,7 @@ impl RustopApp {
         let (cert_prompt_tx, cert_prompt_rx) = std::sync::mpsc::channel();
         let (ping_tx, ping_rx) = std::sync::mpsc::channel();
         let kbd_hook = SystemKeyboardHook::new(cc.egui_ctx.clone());
+        let initial_protect = store.protect_from_capture;
 
         Ok(Self {
             rt,
@@ -162,7 +170,11 @@ impl RustopApp {
             show_diagnostics: false,
             show_trusted_certs_modal: false,
             show_help_modal: false,
+            show_clear_data_confirm: false,
             public_mode: cli.public_mode,
+            last_applied_capture_protection: None,
+            capture_reapply_frames: if initial_protect { 4 } else { 0 },
+            last_window_title: String::new(),
             cert_prompt_tx,
             cert_prompt_rx,
             active_cert_prompt: None,
@@ -174,6 +186,106 @@ impl RustopApp {
             startup_auto_connect,
             kbd_hook,
         })
+    }
+
+    fn toggle_capture_protection(&mut self, ctx: &egui::Context) {
+        self.store.protect_from_capture = !self.store.protect_from_capture;
+        self.capture_reapply_frames = 3;
+        self.last_applied_capture_protection = None;
+        let status = apply_capture_protection(self.store.protect_from_capture);
+        if !self.public_mode {
+            let _ = self.store.save_default();
+        }
+        self.sync_window_title(ctx);
+        if self.store.protect_from_capture {
+            if status.os_supported {
+                self.launcher.status_banner = Some((
+                    true,
+                    "Screen Capture Shield ON — Rustop is hidden/blacked out from screensharing & screenshots."
+                        .to_owned(),
+                ));
+            } else {
+                self.launcher.status_banner = Some((
+                    true,
+                    "Privacy Shield ON — window title redacted (enable Hide IP to mask addresses on screen)."
+                        .to_owned(),
+                ));
+            }
+        } else {
+            self.launcher.status_banner = Some((
+                true,
+                "Screen Capture Shield OFF — normal screensharing restored.".to_owned(),
+            ));
+        }
+    }
+
+    fn toggle_mask_addresses(&mut self, ctx: &egui::Context) {
+        self.store.mask_addresses = !self.store.mask_addresses;
+        if !self.public_mode {
+            let _ = self.store.save_default();
+        }
+        self.sync_window_title(ctx);
+    }
+
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let session_title = match self.active_view {
+            ActiveView::Session(sid) => self
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.title.as_str()),
+            ActiveView::Launcher => None,
+        };
+        let desired = safe_window_title(
+            session_title,
+            self.store.protect_from_capture,
+            self.store.mask_addresses,
+        );
+        if self.last_window_title != desired {
+            self.last_window_title = desired.clone();
+            ctx.send_viewport_cmd(ViewportCommand::Title(desired));
+        }
+    }
+
+    fn sync_capture_protection(&mut self) {
+        let desired = self.store.protect_from_capture;
+        if self.last_applied_capture_protection != Some(desired) || self.capture_reapply_frames > 0
+        {
+            let status = apply_capture_protection(desired);
+            if status.applied_windows > 0 || !status.os_supported {
+                self.last_applied_capture_protection = Some(desired);
+            }
+            self.capture_reapply_frames = self.capture_reapply_frames.saturating_sub(1);
+        }
+    }
+
+    fn clear_all_stored_data(&mut self, ctx: &egui::Context) {
+        let mut ids: Vec<Uuid> = self.store.profiles.iter().map(|p| p.id).collect();
+        if !ids.contains(&self.launcher.draft.id) {
+            ids.push(self.launcher.draft.id);
+        }
+        let creds_removed = CredentialStore::delete_all_rustop_credentials(&ids);
+
+        self.store.clear_all_stored_connections();
+        let _ = self.store.save_default();
+
+        if let Ok(mut certs) = self.trusted_certs.lock() {
+            certs.entries.clear();
+            let _ = certs.save_exact_if_backed();
+        }
+
+        self.launcher.draft = ConnectionProfile::default();
+        self.launcher.password_input.clear();
+        self.launcher.gateway_password_input.clear();
+        self.launcher.password_loaded_from_keyring = false;
+        self.launcher.ping_status = None;
+        self.launcher.status_banner = Some((
+            true,
+            format!(
+                "Cleared all saved profiles, recent hosts, trusted certificates, and {creds_removed} saved keyring credential(s)."
+            ),
+        ));
+        self.sync_window_title(ctx);
     }
 
     fn ensure_compact_size(&mut self, ctx: &egui::Context, target: [f32; 2]) {
@@ -324,7 +436,11 @@ impl RustopApp {
             SessionState::Connected => {
                 if let Some(session) = self.connecting_session.take() {
                     let sid = session.id;
-                    let title = session.title.clone();
+                    let title = if self.store.mask_addresses {
+                        "Protected Host".to_owned()
+                    } else {
+                        session.title.clone()
+                    };
                     let wants_fullscreen = session.profile.display.fullscreen;
                     let (w, h) = session.profile.display.sanitized_dimensions();
 
@@ -332,13 +448,16 @@ impl RustopApp {
                     self.sessions.push(session);
                     self.active_view = ActiveView::Session(sid);
                     self.last_compact_size = None;
-                    ctx.send_viewport_cmd(ViewportCommand::Title(format!("{title} — Rustop")));
+                    self.sync_window_title(ctx);
                     if wants_fullscreen {
                         let win_w = f32::from(w).clamp(800.0, 1366.0);
                         let win_h = (f32::from(h) + 28.0).clamp(540.0, 820.0);
                         self.last_windowed_session_size = Vec2::new(win_w, win_h);
                         self.is_fullscreen = true;
                         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                        if self.store.protect_from_capture {
+                            self.capture_reapply_frames = 3;
+                        }
                     } else {
                         let win_w = f32::from(w).clamp(800.0, 1366.0);
                         let win_h = (f32::from(h) + 28.0).clamp(540.0, 820.0);
@@ -402,17 +521,19 @@ impl RustopApp {
         if self.active_view == ActiveView::Session(sid) {
             if let Some(last) = self.sessions.last() {
                 self.active_view = ActiveView::Session(last.id);
-                ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} — Rustop", last.title)));
             } else {
                 self.active_view = ActiveView::Launcher;
-                ctx.send_viewport_cmd(ViewportCommand::Title("Rustop".to_owned()));
                 if self.is_fullscreen {
                     self.is_fullscreen = false;
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                    if self.store.protect_from_capture {
+                        self.capture_reapply_frames = 3;
+                    }
                 }
                 let sz = self.desired_launcher_size();
                 self.ensure_compact_size(ctx, sz);
             }
+            self.sync_window_title(ctx);
         }
     }
 
@@ -682,6 +803,15 @@ impl RustopApp {
                     let sz = self.desired_launcher_size();
                     self.ensure_compact_size(ctx, sz);
                 }
+                LauncherAction::ToggleCaptureProtection => {
+                    self.toggle_capture_protection(ctx);
+                }
+                LauncherAction::ToggleMaskAddresses => {
+                    self.toggle_mask_addresses(ctx);
+                }
+                LauncherAction::RequestClearAllData => {
+                    self.show_clear_data_confirm = true;
+                }
             }
         }
     }
@@ -757,15 +887,30 @@ impl RustopApp {
                                     .min_col_width(72.0)
                                     .show(ui, |ui| {
                                         ui.label(RichText::new("Computer:").strong());
-                                        ui.monospace(&prompt.info.endpoint);
+                                        let ep_display = if self.store.mask_addresses {
+                                            mask_host(&prompt.info.endpoint)
+                                        } else {
+                                            prompt.info.endpoint.clone()
+                                        };
+                                        ui.monospace(ep_display);
                                         ui.end_row();
 
                                         ui.label(RichText::new("Subject:").strong());
-                                        ui.label(&prompt.info.subject);
+                                        let subj_display = if self.store.mask_addresses {
+                                            "CN=••••••".to_owned()
+                                        } else {
+                                            prompt.info.subject.clone()
+                                        };
+                                        ui.label(subj_display);
                                         ui.end_row();
 
                                         ui.label(RichText::new("Issuer:").strong());
-                                        ui.label(&prompt.info.issuer);
+                                        let iss_display = if self.store.mask_addresses {
+                                            "CN=••••••".to_owned()
+                                        } else {
+                                            prompt.info.issuer.clone()
+                                        };
+                                        ui.label(iss_display);
                                         ui.end_row();
 
                                         ui.label(RichText::new("Valid:").strong());
@@ -854,10 +999,14 @@ impl RustopApp {
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         ui.label(RichText::new("Enter your credentials").strong().size(14.0));
+                        let target_addr = if self.store.mask_addresses {
+                            mask_host(&cred_prompt.profile.general.display_address())
+                        } else {
+                            cred_prompt.profile.general.display_address()
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "These credentials will be used to connect to {}.",
-                                cred_prompt.profile.general.display_address()
+                                "These credentials will be used to connect to {target_addr}."
                             ))
                             .weak()
                             .size(12.0),
@@ -1050,7 +1199,11 @@ impl RustopApp {
         let Some(session) = &self.connecting_session else {
             return;
         };
-        let title = session.title.clone();
+        let title = if self.store.mask_addresses {
+            "Protected Host".to_owned()
+        } else {
+            session.title.clone()
+        };
         let (state_text, status_detail) = {
             let st = session.shared.lock().unwrap_or_else(|e| e.into_inner());
             let label = match &st.state {
@@ -1117,6 +1270,9 @@ impl RustopApp {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(win_size));
+        if self.store.protect_from_capture {
+            self.capture_reapply_frames = 3;
+        }
 
         if let Some(pos) = drag_from_pos {
             let outer_min = ctx
@@ -1163,12 +1319,27 @@ impl RustopApp {
             return;
         }
         let ctx = ui.ctx().clone();
+
+        // Keep OS-level Screen Capture Shield and redacted window title synced
+        self.sync_capture_protection();
+        self.sync_window_title(&ctx);
+
+        // Global Ctrl+Alt+P shortcut toggles Screen Capture Protection while on Launcher/modals
+        if matches!(self.active_view, ActiveView::Launcher)
+            && ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::P))
+        {
+            self.toggle_capture_protection(&ctx);
+        }
         let active_sid = match self.active_view {
             ActiveView::Session(sid) => Some(sid),
             ActiveView::Launcher => None,
         };
         let mut req_fullscreen = false;
         let mut req_screenshot: Option<Uuid> = None;
+        let mut req_toggle_shield = false;
+        let mut req_toggle_mask = false;
+        let mask_addresses = self.store.mask_addresses;
+        let protect_from_capture = self.store.protect_from_capture;
 
         egui::Panel::top("rustop_top_bar")
             .exact_size(28.0)
@@ -1188,7 +1359,7 @@ impl RustopApp {
                     let mut to_close: Option<Uuid> = None;
                     let mut to_select: Option<Uuid> = None;
 
-                    for s in &self.sessions {
+                    for (idx, s) in self.sessions.iter().enumerate() {
                         ui.separator();
                         let state = s
                             .shared
@@ -1205,10 +1376,15 @@ impl RustopApp {
                             }
                         };
                         let active = self.active_view == ActiveView::Session(s.id);
+                        let tab_label = if mask_addresses {
+                            format!("Protected Session {}", idx + 1)
+                        } else {
+                            s.title.clone()
+                        };
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("●").color(dot_col).size(9.5));
                             if ui
-                                .selectable_label(active, RichText::new(&s.title).size(12.0))
+                                .selectable_label(active, RichText::new(tab_label).size(12.0))
                                 .clicked()
                             {
                                 to_select = Some(s.id);
@@ -1259,6 +1435,30 @@ impl RustopApp {
                                     ScalingMode::NativeOneToOne => ScalingMode::DynamicResize,
                                 };
                             }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if protect_from_capture {
+                                            "Shield: ON"
+                                        } else {
+                                            "Shield"
+                                        })
+                                        .size(11.5)
+                                        .color(if protect_from_capture {
+                                            Color32::from_rgb(55, 215, 125)
+                                        } else {
+                                            ui.visuals().text_color()
+                                        }),
+                                    )
+                                    .small(),
+                                )
+                                .on_hover_text(
+                                    "Toggle Screen Capture Protection (Ctrl+Alt+P): hide/black out Rustop from screensharing & screenshots",
+                                )
+                                .clicked()
+                            {
+                                req_toggle_shield = true;
+                            }
                             ui.menu_button("Keys ▾", |ui| {
                                 if ui.button("Ctrl+Alt+Del").clicked() {
                                     session.send_operations(combo_ctrl_alt_del());
@@ -1284,6 +1484,12 @@ impl RustopApp {
                                     session.send_operations(combo_print_screen());
                                     ui.close();
                                 }
+                                ui.separator();
+                                let mut m = mask_addresses;
+                                if ui.checkbox(&mut m, "Mask IP / Hostname").clicked() {
+                                    req_toggle_mask = true;
+                                    ui.close();
+                                }
                             });
                         });
                     }
@@ -1306,6 +1512,15 @@ impl RustopApp {
             }
             self.is_fullscreen = true;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+            if self.store.protect_from_capture {
+                self.capture_reapply_frames = 3;
+            }
+        }
+        if req_toggle_shield {
+            self.toggle_capture_protection(&ctx);
+        }
+        if req_toggle_mask {
+            self.toggle_mask_addresses(&ctx);
         }
         if let Some(sid) = req_screenshot {
             self.save_screenshot_for_session(sid);
@@ -1418,9 +1633,30 @@ impl RustopApp {
                     });
 
                     ui.add_space(6.0);
+                    ui.label(RichText::new("Privacy & Screensharing").strong());
+                    let mut cap_on = self.store.protect_from_capture;
+                    if ui
+                        .checkbox(
+                            &mut cap_on,
+                            "Block screen capture / screensharing (black out window)",
+                        )
+                        .clicked()
+                    {
+                        self.toggle_capture_protection(ctx);
+                    }
+                    let mut mask_on = self.store.mask_addresses;
+                    if ui
+                        .checkbox(&mut mask_on, "Mask IP addresses & usernames on screen")
+                        .clicked()
+                    {
+                        self.toggle_mask_addresses(ctx);
+                    }
+
+                    ui.add_space(6.0);
                     ui.label(RichText::new("Shortcuts").strong());
                     ui.label("• Enter: Connect");
                     ui.label("• Ctrl+Alt+Enter: Toggle Full Screen");
+                    ui.label("• Ctrl+Alt+P: Toggle Screen Capture Protection");
                     ui.label("• Keys ▾ bar: Send Ctrl+Alt+Del, Win, Alt+Tab");
                     ui.add_space(6.0);
                     ui.label(
@@ -1429,12 +1665,105 @@ impl RustopApp {
                             .weak(),
                     );
                     ui.add_space(8.0);
-                    if ui.button("Manage Trusted Certificates...").clicked() {
-                        self.show_trusted_certs_modal = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Trusted Certificates...").clicked() {
+                            self.show_trusted_certs_modal = true;
+                        }
+                        let clear_btn = egui::Button::new(
+                            RichText::new("Clear All Stored Data...")
+                                .color(Color32::from_rgb(235, 95, 95)),
+                        )
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(185, 65, 65)));
+                        if ui.add(clear_btn).clicked() {
+                            self.show_clear_data_confirm = true;
+                        }
+                    });
                 });
             if !open {
                 self.show_help_modal = false;
+            }
+        }
+
+        // Confirmation Warning Modal for "Clear All Stored Data"
+        if self.show_clear_data_confirm {
+            let mut open = true;
+            let mut confirmed = false;
+            let mut cancelled = false;
+            let profile_count = self.store.profiles.len();
+            let recent_count = self.store.recent_computers.len();
+            let cert_count = self
+                .trusted_certs
+                .lock()
+                .map(|g| g.entries.len())
+                .unwrap_or(0);
+
+            egui::Window::new("Clear All Stored Data?")
+                .open(&mut open)
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(370.0);
+                    Frame::new()
+                        .fill(Color32::from_rgb(155, 34, 34))
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(
+                                    "Warning: This will permanently erase all saved RDP data.",
+                                )
+                                .color(Color32::WHITE)
+                                .strong(),
+                            );
+                        });
+
+                    ui.add_space(10.0);
+                    ui.label("The following stored data will be removed:");
+                    ui.add_space(4.0);
+                    ui.label(format!("• {profile_count} saved RDP profile(s)"));
+                    ui.label(format!("• {recent_count} recent computer address(es)"));
+                    ui.label("• All saved RDP & Gateway passwords in your OS Keyring");
+                    ui.label(format!("• {cert_count} trusted server certificate(s)"));
+                    ui.label("• Cached remote desktop bitmap tiles");
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("This action cannot be undone.")
+                            .color(Color32::from_rgb(235, 110, 110))
+                            .strong(),
+                    );
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized([88.0, 26.0], egui::Button::new("Cancel"))
+                            .clicked()
+                            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            cancelled = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let confirm_btn = egui::Button::new(
+                                RichText::new("Yes, Clear Everything")
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(192, 46, 46))
+                            .min_size(Vec2::new(152.0, 26.0));
+                            if ui.add(confirm_btn).clicked() {
+                                confirmed = true;
+                            }
+                        });
+                    });
+                });
+
+            if confirmed {
+                self.show_clear_data_confirm = false;
+                self.clear_all_stored_data(ctx);
+            } else if cancelled || !open {
+                self.show_clear_data_confirm = false;
             }
         }
     }
@@ -1443,6 +1772,17 @@ impl RustopApp {
 impl eframe::App for RustopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        // Keep OS-level Screen Capture Shield and redacted window title synced
+        self.sync_capture_protection();
+        self.sync_window_title(&ctx);
+
+        // Global Ctrl+Alt+P shortcut toggles Screen Capture Protection while on Launcher/modals
+        if matches!(self.active_view, ActiveView::Launcher)
+            && ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::P))
+        {
+            self.toggle_capture_protection(&ctx);
+        }
 
         while let Ok(res) = self.ping_rx.try_recv() {
             self.launcher.ping_status = Some(res);
@@ -1491,7 +1831,9 @@ impl eframe::App for RustopApp {
             ActiveView::Session(sid) => {
                 let mut viewer_actions = Vec::new();
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                    let modal_active = self.show_help_modal || self.show_trusted_certs_modal;
+                    let modal_active = self.show_help_modal
+                        || self.show_trusted_certs_modal
+                        || self.show_clear_data_confirm;
                     if modal_active {
                         self.kbd_hook.set_mode(HookCaptureMode::Off);
                         let _ = self.kbd_hook.drain_events();
@@ -1501,6 +1843,8 @@ impl eframe::App for RustopApp {
                         session,
                         self.is_fullscreen,
                         &mut self.show_diagnostics,
+                        self.store.protect_from_capture,
+                        self.store.mask_addresses,
                         &self.kbd_hook,
                     );
                     if modal_active {
@@ -1528,6 +1872,9 @@ impl eframe::App for RustopApp {
                                 }
                                 self.is_fullscreen = true;
                                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                                if self.store.protect_from_capture {
+                                    self.capture_reapply_frames = 3;
+                                }
                             }
                         }
                         ViewerAction::DragUnmaximize(pos) => {
@@ -1535,6 +1882,12 @@ impl eframe::App for RustopApp {
                                 session.release_all_input();
                             }
                             self.exit_fullscreen_to_windowed(&ctx, Some(pos));
+                        }
+                        ViewerAction::ToggleCaptureProtection => {
+                            self.toggle_capture_protection(&ctx);
+                        }
+                        ViewerAction::ToggleMaskAddresses => {
+                            self.toggle_mask_addresses(&ctx);
                         }
                         ViewerAction::Disconnect => {
                             self.close_session(&ctx, sid);

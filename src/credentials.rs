@@ -49,6 +49,73 @@ impl CredentialStore {
         let _ = Self::delete_gateway_password(profile_id);
     }
 
+    /// Deletes all saved RDP & Gateway passwords for every known profile ID, and on Windows
+    /// also sweeps any orphaned `*.io.rustop.rdp` generic entries from Windows Credential Manager.
+    pub fn delete_all_rustop_credentials(known_profile_ids: &[Uuid]) -> usize {
+        let mut removed = 0usize;
+        for &id in known_profile_ids {
+            if Self::get_rdp_password(id).is_some() {
+                let _ = Self::delete_rdp_password(id);
+                removed += 1;
+            }
+            if Self::get_gateway_password(id).is_some() {
+                let _ = Self::delete_gateway_password(id);
+                removed += 1;
+            }
+        }
+        #[cfg(windows)]
+        {
+            removed += Self::sweep_windows_credential_manager();
+        }
+        removed
+    }
+
+    #[cfg(windows)]
+    fn sweep_windows_credential_manager() -> usize {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        use windows::Win32::Security::Credentials::{
+            CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree,
+        };
+        use windows::core::PCWSTR;
+
+        let filter_wide: Vec<u16> = OsStr::new(&format!("*.{SERVICE_NAME}"))
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut count = 0u32;
+        let mut creds_ptr: *mut *mut CREDENTIALW = std::ptr::null_mut();
+        let enum_res = unsafe {
+            CredEnumerateW(
+                PCWSTR(filter_wide.as_ptr()),
+                None,
+                &mut count,
+                &mut creds_ptr,
+            )
+        };
+        if enum_res.is_err() || creds_ptr.is_null() {
+            return 0;
+        }
+
+        let mut removed = 0usize;
+        let slice = unsafe { std::slice::from_raw_parts(creds_ptr, count as usize) };
+        for &cred in slice {
+            if cred.is_null() {
+                continue;
+            }
+            let target = unsafe { (*cred).TargetName };
+            if !target.0.is_null()
+                && unsafe { CredDeleteW(PCWSTR(target.0), CRED_TYPE_GENERIC, None) }.is_ok()
+            {
+                removed += 1;
+            }
+        }
+        unsafe { CredFree(creds_ptr.cast()) };
+        removed
+    }
+
     fn set_secret(account: &str, secret: &str) -> Result<()> {
         if secret.is_empty() {
             let _ = Self::delete_secret(account);

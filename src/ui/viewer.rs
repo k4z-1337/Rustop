@@ -21,6 +21,8 @@ pub enum ViewerAction {
     ToggleFullscreen,
     /// Triggered when the user pulls the fullscreen top connection bar downward like a native title bar.
     DragUnmaximize(Pos2),
+    ToggleCaptureProtection,
+    ToggleMaskAddresses,
     Disconnect,
     Reconnect,
     BackToLauncher,
@@ -28,11 +30,14 @@ pub enum ViewerAction {
 }
 
 /// Renders the active RDP session canvas, flat fullscreen title bar, input forwarding, and optional diagnostics drawer.
+#[allow(clippy::too_many_arguments)]
 pub fn show_session_viewer(
     ui: &mut egui::Ui,
     session: &mut ActiveSession,
     is_fullscreen: bool,
     show_diagnostics: &mut bool,
+    protect_from_capture: bool,
+    mask_addresses: bool,
     kbd_hook: &SystemKeyboardHook,
 ) -> Vec<ViewerAction> {
     let mut actions = Vec::new();
@@ -149,8 +154,18 @@ pub fn show_session_viewer(
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        for line in &logs_snapshot {
-                            ui.monospace(RichText::new(line).size(11.5));
+                        if mask_addresses {
+                            ui.label(
+                                RichText::new(
+                                    "Connection logs are hidden while IP Masking is enabled.",
+                                )
+                                .weak()
+                                .italics(),
+                            );
+                        } else {
+                            for line in &logs_snapshot {
+                                ui.monospace(RichText::new(line).size(11.5));
+                            }
                         }
                     });
             });
@@ -235,6 +250,8 @@ pub fn show_session_viewer(
                     &telemetry,
                     is_fullscreen,
                     show_diagnostics,
+                    protect_from_capture,
+                    mask_addresses,
                     &mut actions,
                 )
             } else {
@@ -314,7 +331,12 @@ pub fn show_session_viewer(
 
             // Status overlay when Connecting, Authenticating, Reconnecting, Disconnected, or Failed
             if state != SessionState::Connected {
-                render_status_overlay(ui, panel_rect, &session.title, &state, &mut actions);
+                let overlay_title = if mask_addresses {
+                    "Protected Host"
+                } else {
+                    &session.title
+                };
+                render_status_overlay(ui, panel_rect, overlay_title, &state, &mut actions);
             }
         });
 
@@ -327,6 +349,7 @@ pub fn show_session_viewer(
 #[derive(Clone, Copy)]
 enum BarIcon {
     Pin { pinned: bool },
+    Shield { active: bool },
     ChevronLeft,
     ChevronRight,
     Minimize,
@@ -414,6 +437,49 @@ fn flat_bar_icon_button(
                 );
             }
         }
+        BarIcon::Shield { active } => {
+            let col = if active {
+                Color32::from_rgb(92, 240, 152)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+            };
+            let s = Stroke::new(1.3, col);
+            let pts = [
+                Pos2::new(c.x, c.y - 5.0),
+                Pos2::new(c.x + 4.2, c.y - 3.2),
+                Pos2::new(c.x + 3.6, c.y + 1.5),
+                Pos2::new(c.x, c.y + 5.0),
+                Pos2::new(c.x - 3.6, c.y + 1.5),
+                Pos2::new(c.x - 4.2, c.y - 3.2),
+                Pos2::new(c.x, c.y - 5.0),
+            ];
+            if active {
+                p.add(egui::Shape::convex_polygon(
+                    pts[..6].to_vec(),
+                    Color32::from_rgba_unmultiplied(72, 224, 136, 95),
+                    s,
+                ));
+                // Tiny checkmark inside active shield
+                p.line_segment(
+                    [
+                        Pos2::new(c.x - 1.8, c.y + 0.2),
+                        Pos2::new(c.x - 0.3, c.y + 1.8),
+                    ],
+                    Stroke::new(1.3, Color32::WHITE),
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(c.x - 0.3, c.y + 1.8),
+                        Pos2::new(c.x + 2.2, c.y - 1.5),
+                    ],
+                    Stroke::new(1.3, Color32::WHITE),
+                );
+            } else {
+                for seg in pts.windows(2) {
+                    p.line_segment([seg[0], seg[1]], s);
+                }
+            }
+        }
         BarIcon::ChevronLeft => {
             let s = Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
             p.line_segment(
@@ -490,6 +556,8 @@ fn render_flat_connection_bar(
     telemetry: &crate::session::SessionTelemetry,
     is_fullscreen: bool,
     show_diagnostics: &mut bool,
+    protect_from_capture: bool,
+    mask_addresses: bool,
     actions: &mut Vec<ViewerAction>,
 ) -> bool {
     let ctx = ui.ctx();
@@ -599,18 +667,42 @@ fn render_flat_connection_bar(
                             session.pin_connection_bar = !session.pin_connection_bar;
                         }
 
+                        // 1b. Screen Capture Shield toggle (blacks out window from OBS/Discord/Zoom/screenshots)
+                        if flat_bar_icon_button(
+                            ui,
+                            BarIcon::Shield {
+                                active: protect_from_capture,
+                            },
+                            22.0,
+                            hover_light,
+                            if protect_from_capture {
+                                "Screen Capture Protection: ON (Ctrl+Alt+P to disable)"
+                            } else {
+                                "Screen Capture Protection: OFF (Ctrl+Alt+P to black out from screensharing)"
+                            },
+                        )
+                        .clicked()
+                        {
+                            actions.push(ViewerAction::ToggleCaptureProtection);
+                        }
+
                         // 2. Draggable Title-Bar Grip + Lock Status + Hostname
                         let lock_col = if telemetry.tls_active {
                             Color32::from_rgb(108, 232, 152)
                         } else {
                             Color32::from_rgb(245, 204, 96)
                         };
-                        let title_text = if session.bar_collapsed && session.title.chars().count() > 16
+                        let raw_title = if mask_addresses {
+                            "Protected Host"
+                        } else {
+                            &session.title
+                        };
+                        let title_text = if session.bar_collapsed && raw_title.chars().count() > 16
                         {
-                            let prefix: String = session.title.chars().take(15).collect();
+                            let prefix: String = raw_title.chars().take(15).collect();
                             format!("{prefix}…")
                         } else {
-                            session.title.clone()
+                            raw_title.to_owned()
                         };
                         let font = egui::FontId::proportional(12.0);
                         let title_galley =
@@ -767,6 +859,25 @@ fn render_flat_connection_bar(
                                                 session.scaling_mode = mode;
                                                 ui.close();
                                             }
+                                        }
+                                        ui.separator();
+                                        ui.label(RichText::new("Privacy").weak().small());
+                                        let mut cap_on = protect_from_capture;
+                                        if ui
+                                            .checkbox(
+                                                &mut cap_on,
+                                                "Block Screen Capture (Ctrl+Alt+P)",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(ViewerAction::ToggleCaptureProtection);
+                                            ui.close();
+                                        }
+                                        let mut mask_on = mask_addresses;
+                                        if ui.checkbox(&mut mask_on, "Mask IP / Hostname").clicked()
+                                        {
+                                            actions.push(ViewerAction::ToggleMaskAddresses);
+                                            ui.close();
                                         }
                                         ui.separator();
                                         if ui.button("Save Screenshot (PNG)...").clicked() {
@@ -1016,6 +1127,11 @@ fn forward_session_input(
                 // Classic mstsc.exe fullscreen toggle shortcut: Ctrl+Alt+Enter
                 if pressed && ev_mods.ctrl && ev_mods.alt && key == egui::Key::Enter {
                     actions.push(ViewerAction::ToggleFullscreen);
+                    continue;
+                }
+                // Screen Capture Protection toggle shortcut: Ctrl+Alt+P
+                if pressed && ev_mods.ctrl && ev_mods.alt && key == egui::Key::P {
+                    actions.push(ViewerAction::ToggleCaptureProtection);
                     continue;
                 }
                 let effective = physical_key.unwrap_or(key);

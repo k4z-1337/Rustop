@@ -3,6 +3,7 @@ pub mod certs;
 pub mod cli;
 pub mod credentials;
 pub mod keymap;
+pub mod privacy;
 pub mod profile;
 pub mod rdp_file;
 pub mod session;

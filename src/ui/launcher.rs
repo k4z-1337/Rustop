@@ -3,6 +3,7 @@ use egui::{
 };
 use uuid::Uuid;
 
+use crate::privacy::{mask_host, mask_username};
 use crate::profile::{
     AudioPlaybackSetting, AudioQualitySetting, ColorDepth, ConnectionProfile, ConnectionSpeed,
     DriveRedirectMode, GatewayMode, KeyboardHookMode, ProfileStore, RESOLUTION_PRESETS,
@@ -60,6 +61,9 @@ pub enum LauncherAction {
     OpenHelp,
     OpenTrustedCerts,
     ToggleOptions(bool),
+    ToggleCaptureProtection,
+    ToggleMaskAddresses,
+    RequestClearAllData,
 }
 
 /// Clean, compact classic `mstsc.exe` launcher state.
@@ -139,8 +143,8 @@ impl LauncherState {
                         }
                     });
 
-                // 3. Classic bottom bar: [ (▾) Show Options ]   ...   [ Connect ] [ Help ]
-                self.render_footer_bar(ui, dark, enter_pressed, &mut actions);
+                // 3. Classic bottom bar: [ (▾) Show Options ] [ Shield ]  ...  [ Connect ] [ Help ]
+                self.render_footer_bar(ui, store, dark, enter_pressed, &mut actions);
             });
 
         // Optional Save Profile Name modal when clicking "Save Profile..."
@@ -310,6 +314,8 @@ impl LauncherState {
                 ui.label("User name:");
                 let user_display = if self.draft.general.username.trim().is_empty() {
                     "None specified".to_owned()
+                } else if store.mask_addresses {
+                    mask_username(&self.draft.general.username)
                 } else if self.draft.general.domain.trim().is_empty() {
                     self.draft.general.username.trim().to_owned()
                 } else {
@@ -466,6 +472,7 @@ impl LauncherState {
             let text_w = (ui.available_width() - 28.0).max(160.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.draft.general.computer)
+                    .password(store.mask_addresses)
                     .hint_text("Example: computer.fabrikam.com or 192.168.1.50")
                     .desired_width(text_w),
             );
@@ -492,7 +499,16 @@ impl LauncherState {
                     });
                     for p in profiles {
                         let star = if p.favorite { "★ " } else { "" };
-                        let label = if p.name.trim().is_empty()
+                        let label = if store.mask_addresses {
+                            let masked = mask_host(&p.general.display_address());
+                            if p.name.trim().is_empty()
+                                || p.name.eq_ignore_ascii_case(&p.general.computer)
+                            {
+                                format!("{star}{masked}")
+                            } else {
+                                format!("{star}{}  ({masked})", p.name.trim())
+                            }
+                        } else if p.name.trim().is_empty()
                             || p.name.eq_ignore_ascii_case(&p.general.computer)
                         {
                             format!("{star}{}", p.general.display_address())
@@ -525,7 +541,12 @@ impl LauncherState {
                     ui.label(RichText::new("Recent Computers").small().strong().weak());
                     ui.separator();
                     for host in extra_recents {
-                        if ui.button(host).clicked() {
+                        let display = if store.mask_addresses {
+                            mask_host(host)
+                        } else {
+                            host.clone()
+                        };
+                        if ui.button(display).clicked() {
                             self.draft.general.computer = host.clone();
                             actions.push(LauncherAction::ComputerChanged);
                             ui.close();
@@ -548,6 +569,7 @@ impl LauncherState {
     fn render_footer_bar(
         &mut self,
         ui: &mut egui::Ui,
+        store: &ProfileStore,
         dark: bool,
         enter_pressed: bool,
         actions: &mut Vec<LauncherAction>,
@@ -571,7 +593,7 @@ impl LauncherState {
             .inner_margin(Margin::symmetric(14, 9))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Left: classic "(▾) Show Options" / "(▴) Hide Options"
+                    // Left: classic "(▾) Show Options" / "(▴) Hide Options" + compact Privacy toggles
                     let opt_text = if self.show_options {
                         "▴  Hide Options"
                     } else {
@@ -580,6 +602,57 @@ impl LauncherState {
                     if ui.add(egui::Button::new(opt_text).frame(false)).clicked() {
                         self.show_options = !self.show_options;
                         actions.push(LauncherAction::ToggleOptions(self.show_options));
+                    }
+
+                    ui.add_space(4.0);
+                    let shield_on = store.protect_from_capture;
+                    let shield_btn = egui::Button::new(
+                        RichText::new(if shield_on { "Shield: ON" } else { "Shield" })
+                            .size(11.5)
+                            .color(if shield_on {
+                                Color32::from_rgb(50, 210, 120)
+                            } else {
+                                ui.visuals().text_color()
+                            }),
+                    )
+                    .stroke(if shield_on {
+                        Stroke::new(1.2, Color32::from_rgb(45, 185, 105))
+                    } else {
+                        Stroke::new(1.0, ui.visuals().widgets.inactive.bg_stroke.color)
+                    });
+                    if ui
+                        .add(shield_btn)
+                        .on_hover_text(
+                            "Screen Capture Protection (Ctrl+Alt+P): blacks out & hides Rustop from Discord, OBS, Zoom, Teams, and screenshots",
+                        )
+                        .clicked()
+                    {
+                        actions.push(LauncherAction::ToggleCaptureProtection);
+                    }
+
+                    let mask_on = store.mask_addresses;
+                    let mask_btn = egui::Button::new(
+                        RichText::new(if mask_on { "IP: Hidden" } else { "Hide IP" })
+                            .size(11.5)
+                            .color(if mask_on {
+                                Color32::from_rgb(95, 175, 255)
+                            } else {
+                                ui.visuals().text_color()
+                            }),
+                    )
+                    .stroke(if mask_on {
+                        Stroke::new(1.2, Color32::from_rgb(70, 150, 240))
+                    } else {
+                        Stroke::new(1.0, ui.visuals().widgets.inactive.bg_stroke.color)
+                    });
+                    if ui
+                        .add(mask_btn)
+                        .on_hover_text(
+                            "Mask IP addresses, hostnames, and usernames on screen (Streamer Mode)",
+                        )
+                        .clicked()
+                    {
+                        actions.push(LauncherAction::ToggleMaskAddresses);
                     }
 
                     // Right: [ Connect ] [ Help ]
@@ -636,6 +709,7 @@ impl LauncherState {
                     ui.label("User name:");
                     let user_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.draft.general.username)
+                            .password(store.mask_addresses)
                             .hint_text("user, DOMAIN\\user, or user@domain")
                             .desired_width(f32::INFINITY),
                     );
@@ -768,6 +842,34 @@ impl LauncherState {
                 {
                     actions.push(LauncherAction::ImportRdpFile);
                 }
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Reset saved profiles, recent hosts & keyring passwords:")
+                        .weak()
+                        .size(11.5),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let clear_btn = egui::Button::new(
+                        RichText::new("Clear All Data...")
+                            .color(Color32::from_rgb(235, 95, 95))
+                            .size(11.5),
+                    )
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(185, 65, 65)));
+                    if ui
+                        .add(clear_btn)
+                        .on_hover_text(
+                            "Permanently delete all stored RDP profiles, recent hosts, saved passwords, and trusted certificates (asks for confirmation)",
+                        )
+                        .clicked()
+                    {
+                        actions.push(LauncherAction::RequestClearAllData);
+                    }
+                });
             });
         });
 
