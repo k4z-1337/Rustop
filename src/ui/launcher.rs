@@ -6,10 +6,10 @@ use uuid::Uuid;
 use crate::privacy::{mask_host, mask_username};
 use crate::profile::{
     AudioPlaybackSetting, AudioQualitySetting, ColorDepth, ConnectionProfile, ConnectionSpeed,
-    DriveRedirectMode, GatewayMode, KeyboardHookMode, ProfileStore, ProxyKind, RESOLUTION_PRESETS,
+    DriveRedirectMode, GatewayMode, KeyboardHookMode, ProfileStore, RESOLUTION_PRESETS,
     RemoteGuardSetting, SCALE_FACTORS, ScalingMode, ServerAuthLevel, SharedFolder,
 };
-use crate::proxy::parse_proxy_uri;
+use crate::wireguard::{WireGuardSecrets, short_key_preview};
 
 pub const COMPACT_SIZE: [f32; 2] = [476.0, 266.0];
 pub const EXPANDED_SIZE: [f32; 2] = [476.0, 575.0];
@@ -21,7 +21,7 @@ pub enum OptionsTab {
     Display,
     LocalResources,
     Experience,
-    Proxy,
+    WireGuard,
     Advanced,
 }
 
@@ -31,7 +31,7 @@ impl OptionsTab {
         Self::Display,
         Self::LocalResources,
         Self::Experience,
-        Self::Proxy,
+        Self::WireGuard,
         Self::Advanced,
     ];
 
@@ -41,7 +41,7 @@ impl OptionsTab {
             Self::Display => "Display",
             Self::LocalResources => "Local Resources",
             Self::Experience => "Experience",
-            Self::Proxy => "Proxy",
+            Self::WireGuard => "WireGuard",
             Self::Advanced => "Advanced",
         }
     }
@@ -60,10 +60,12 @@ pub enum LauncherAction {
     ImportRdpFile,
     ExportRdpFile,
     TestPing,
-    TestProxy,
+    LoadWireGuardConf,
+    ApplyWireGuardConfText(String),
+    RemoveWireGuardConf,
+    TestWireGuard,
     SendWol,
     ClearSavedPassword,
-    ClearSavedProxyPassword,
     OpenHelp,
     OpenTrustedCerts,
     ToggleOptions(bool),
@@ -77,11 +79,11 @@ pub struct LauncherState {
     pub draft: ConnectionProfile,
     pub password_input: String,
     pub gateway_password_input: String,
-    pub proxy_password_input: String,
-    pub proxy_show_password: bool,
-    pub proxy_password_loaded_from_keyring: bool,
-    pub proxy_uri_paste: String,
-    pub proxy_test_status: Option<(bool, String)>,
+    pub wg_secrets: WireGuardSecrets,
+    pub wg_key_loaded_from_keyring: bool,
+    pub wg_show_paste_box: bool,
+    pub wg_paste_input: String,
+    pub wg_test_status: Option<(bool, String)>,
     pub password_loaded_from_keyring: bool,
     pub show_options: bool,
     pub active_tab: OptionsTab,
@@ -102,11 +104,11 @@ impl Default for LauncherState {
             draft: ConnectionProfile::default(),
             password_input: String::new(),
             gateway_password_input: String::new(),
-            proxy_password_input: String::new(),
-            proxy_show_password: false,
-            proxy_password_loaded_from_keyring: false,
-            proxy_uri_paste: String::new(),
-            proxy_test_status: None,
+            wg_secrets: WireGuardSecrets::default(),
+            wg_key_loaded_from_keyring: false,
+            wg_show_paste_box: false,
+            wg_paste_input: String::new(),
+            wg_test_status: None,
             password_loaded_from_keyring: false,
             show_options: false,
             active_tab: OptionsTab::General,
@@ -382,17 +384,21 @@ impl LauncherState {
                 );
                 ui.end_row();
 
-                if self.draft.advanced.proxy.is_enabled() {
-                    ui.label("Proxy:");
-                    let proxy_ep = if store.mask_addresses {
-                        mask_host(&self.draft.advanced.proxy.display_endpoint())
+                if self.draft.advanced.wireguard.is_active() {
+                    ui.label("WireGuard:");
+                    let wg_summary = if store.mask_addresses {
+                        let ep_masked = mask_host(&self.draft.advanced.wireguard.endpoint);
+                        if self.draft.advanced.wireguard.config_name.trim().is_empty() {
+                            ep_masked
+                        } else {
+                            format!(
+                                "{}  •  {ep_masked}",
+                                self.draft.advanced.wireguard.config_name.trim()
+                            )
+                        }
                     } else {
-                        self.draft.advanced.proxy.display_endpoint()
+                        self.draft.advanced.wireguard.display_summary()
                     };
-                    let proxy_text = format!(
-                        "{}  •  {proxy_ep}",
-                        self.draft.advanced.proxy.kind.short_label()
-                    );
                     ui.allocate_ui_with_layout(
                         Vec2::new(val_col_w, 20.0),
                         Layout::left_to_right(Align::Center),
@@ -400,20 +406,20 @@ impl LauncherState {
                             ui.set_max_width(val_col_w);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&proxy_text)
-                                        .color(Color32::from_rgb(90, 175, 250))
+                                    RichText::new(&wg_summary)
+                                        .color(Color32::from_rgb(72, 205, 130))
                                         .size(12.0),
                                 )
                                 .truncate(),
                             )
-                            .on_hover_text(&proxy_text);
+                            .on_hover_text(&wg_summary);
                         },
                     );
                     ui.end_row();
                 }
             });
 
-        ui.add_space(if self.draft.advanced.proxy.is_enabled() {
+        ui.add_space(if self.draft.advanced.wireguard.is_active() {
             6.0
         } else {
             12.0
@@ -498,7 +504,7 @@ impl LauncherState {
                 } else {
                     Color32::from_rgb(196, 196, 196)
                 };
-                let btn = egui::Button::new(RichText::new(tab.label()).size(12.0))
+                let btn = egui::Button::new(RichText::new(tab.label()).size(11.5))
                     .fill(tab_bg)
                     .stroke(Stroke::new(1.0, border))
                     .corner_radius(CornerRadius {
@@ -550,7 +556,9 @@ impl LauncherState {
                             OptionsTab::Display => self.render_tab_display(ui, dark),
                             OptionsTab::LocalResources => self.render_tab_local_resources(ui, dark),
                             OptionsTab::Experience => self.render_tab_experience(ui, dark),
-                            OptionsTab::Proxy => self.render_tab_proxy(ui, store, actions, dark),
+                            OptionsTab::WireGuard => {
+                                self.render_tab_wireguard(ui, store, actions, dark)
+                            }
                             OptionsTab::Advanced => self.render_tab_advanced(ui, actions, dark),
                         }
                     });
@@ -1584,9 +1592,9 @@ impl LauncherState {
         }
     }
 
-    // ── Proxy Tab (SOCKS5 / SOCKS4 / SOCKS4a / HTTP / HTTPS) ─────────────────
+    // ── WireGuard Tab (Pure-Rust Userspace Tunnel — Drop or Load .conf) ──────
 
-    fn render_tab_proxy(
+    fn render_tab_wireguard(
         &mut self,
         ui: &mut egui::Ui,
         store: &ProfileStore,
@@ -1595,241 +1603,244 @@ impl LauncherState {
     ) {
         group_box(
             ui,
-            "Outbound Proxy (SOCKS5 / SOCKS4 / HTTP / HTTPS)",
+            "WireGuard Tunnel (Userspace — No Admin / Driver Required)",
             dark,
             |ui| {
-                // Quick paste URI bar for 1-click import of socks5://user:pass@host:port or host:port:user:pass
-                ui.horizontal(|ui| {
-                ui.label(RichText::new("Quick paste:").small().weak());
-                let paste_w = (ui.available_width() - 62.0).max(150.0);
-                let paste_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.proxy_uri_paste)
-                        .password(store.mask_addresses)
-                        .hint_text("socks5://user:pass@host:1080  or  host:port:user:pass")
-                        .desired_width(paste_w),
+                let configured = self.draft.advanced.wireguard.is_configured();
+                ui.add_enabled(
+                    configured,
+                    egui::Checkbox::new(
+                        &mut self.draft.advanced.wireguard.enabled,
+                        "Connect through this WireGuard tunnel",
+                    ),
                 );
-                let do_parse = ui.button("Apply").clicked()
-                    || (paste_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                if do_parse && !self.proxy_uri_paste.trim().is_empty() {
-                    if let Some(parsed) = parse_proxy_uri(&self.proxy_uri_paste) {
-                        if let Some(k) = parsed.kind {
-                            self.draft.advanced.proxy.kind = k;
-                        } else if self.draft.advanced.proxy.kind == ProxyKind::None {
-                            self.draft.advanced.proxy.kind = ProxyKind::Socks5;
-                        }
-                        self.draft.advanced.proxy.host = parsed.host;
-                        if let Some(p) = parsed.port {
-                            self.draft.advanced.proxy.port = p;
-                        } else {
-                            self.draft.advanced.proxy.port =
-                                self.draft.advanced.proxy.kind.default_port();
-                        }
-                        if let Some(u) = parsed.username {
-                            self.draft.advanced.proxy.username = u;
-                        }
-                        if let Some(pw) = parsed.password {
-                            self.proxy_password_input = pw;
-                        }
-                        self.proxy_uri_paste.clear();
-                        self.proxy_test_status = Some((
-                            true,
-                            format!(
-                                "Applied {} proxy ({}).",
-                                self.draft.advanced.proxy.kind.short_label(),
-                                if store.mask_addresses {
-                                    mask_host(&self.draft.advanced.proxy.display_endpoint())
-                                } else {
-                                    self.draft.advanced.proxy.display_endpoint()
-                                }
-                            ),
-                        ));
-                    } else {
-                        self.proxy_test_status = Some((
-                            false,
-                            "Could not parse proxy string. Try socks5://host:1080 or http://user:pass@host:8080."
-                                .to_owned(),
-                        ));
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Load .conf file...")
+                        .on_hover_text("Select any standard WireGuard .conf file (or drag & drop it onto the Rustop window)")
+                        .clicked()
+                    {
+                        actions.push(LauncherAction::LoadWireGuardConf);
                     }
+                    if ui
+                        .button(if self.wg_show_paste_box {
+                            "Hide Paste"
+                        } else {
+                            "Paste .conf"
+                        })
+                        .clicked()
+                    {
+                        self.wg_show_paste_box = !self.wg_show_paste_box;
+                    }
+                    if configured && ui.button("Remove").clicked() {
+                        actions.push(LauncherAction::RemoveWireGuardConf);
+                    }
+                });
+
+                if self.wg_show_paste_box {
+                    ui.add_space(6.0);
+                    let paste_w = ui.available_width();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.wg_paste_input)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(6)
+                            .desired_width(paste_w)
+                            .hint_text("[Interface]\nPrivateKey = ...\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = ...\nEndpoint = vpn.example.com:51820"),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let has_text = !self.wg_paste_input.trim().is_empty();
+                        if ui
+                            .add_enabled(has_text, egui::Button::new("Apply Config"))
+                            .clicked()
+                        {
+                            let text = std::mem::take(&mut self.wg_paste_input);
+                            self.wg_show_paste_box = false;
+                            actions.push(LauncherAction::ApplyWireGuardConfText(text));
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            self.wg_paste_input.clear();
+                            self.wg_show_paste_box = false;
+                        }
+                    });
                 }
-            });
 
                 ui.add_space(8.0);
-                let grid_val_w = (ui.available_width() - 98.0).max(160.0);
-                egui::Grid::new("proxy_settings_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .min_col_width(86.0)
-                    .max_col_width(grid_val_w)
-                    .show(ui, |ui| {
-                        ui.label("Proxy type:");
-                        let prev_kind = self.draft.advanced.proxy.kind;
-                        egui::ComboBox::from_id_salt("proxy_kind_combo")
-                            .width(220.0_f32.min(grid_val_w))
-                            .selected_text(self.draft.advanced.proxy.kind.label())
-                            .show_ui(ui, |ui| {
-                                for &k in ProxyKind::ALL {
-                                    ui.selectable_value(
-                                        &mut self.draft.advanced.proxy.kind,
-                                        k,
-                                        k.label(),
-                                    );
-                                }
+                if !configured {
+                    let drop_bg = if dark {
+                        Color32::from_rgb(30, 34, 42)
+                    } else {
+                        Color32::from_rgb(245, 248, 252)
+                    };
+                    let drop_stroke = if dark {
+                        Color32::from_rgb(68, 84, 110)
+                    } else {
+                        Color32::from_rgb(175, 195, 220)
+                    };
+                    Frame::new()
+                        .fill(drop_bg)
+                        .stroke(Stroke::new(1.0, drop_stroke))
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(12, 16))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("Drop a WireGuard .conf file anywhere on this window")
+                                        .strong()
+                                        .size(12.5),
+                                );
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Or click \"Load .conf file...\" above. Works with Mullvad, Proton, Tailscale/WG-Easy, PiVPN, and any standard WireGuard config.",
+                                    )
+                                    .weak()
+                                    .size(11.0),
+                                );
                             });
-                        if self.draft.advanced.proxy.kind != prev_kind {
-                            self.proxy_test_status = None;
-                            if self.draft.advanced.proxy.kind != ProxyKind::None
-                                && (self.draft.advanced.proxy.port == 0
-                                    || self.draft.advanced.proxy.port == prev_kind.default_port())
-                            {
-                                self.draft.advanced.proxy.port =
-                                    self.draft.advanced.proxy.kind.default_port();
-                            }
-                        }
-                        ui.end_row();
-
-                        let enabled = self.draft.advanced.proxy.kind != ProxyKind::None;
-                        ui.add_enabled_ui(enabled, |ui| {
-                            ui.label("Proxy server:");
                         });
-                        ui.add_enabled_ui(enabled, |ui| {
+                } else {
+                    let grid_val_w = (ui.available_width() - 98.0).max(160.0);
+                    egui::Grid::new("wg_summary_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .min_col_width(86.0)
+                        .max_col_width(grid_val_w)
+                        .show(ui, |ui| {
+                            ui.label("Config:");
+                            let cfg_name = self.draft.advanced.wireguard.config_name.clone();
                             ui.allocate_ui_with_layout(
-                                Vec2::new(grid_val_w, 22.0),
+                                Vec2::new(grid_val_w, 18.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.set_max_width(grid_val_w);
-                                    let host_w = (grid_val_w - 94.0).max(120.0);
-                                    let host_resp = ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.draft.advanced.proxy.host,
-                                        )
-                                        .password(store.mask_addresses)
-                                        .hint_text("host, host:port, or host:port:user:pass")
-                                        .desired_width(host_w),
-                                    );
-                                    // Auto-split if the user pastes `host:port:user:pass`, `user:pass@host:port`,
-                                    // or `socks5://user:pass@host:1080` straight into the Proxy server box!
-                                    if host_resp.changed() {
-                                        let before_host = self.draft.advanced.proxy.host.clone();
-                                        let extracted_pw =
-                                            self.draft.advanced.proxy.normalize_inline_host();
-                                        if let Some(pw) = extracted_pw {
-                                            self.proxy_password_input = pw;
-                                        }
-                                        if self.draft.advanced.proxy.host != before_host {
-                                            self.proxy_test_status = Some((
-                                                true,
-                                                format!(
-                                                    "Auto-parsed {} proxy ({}).",
-                                                    self.draft.advanced.proxy.kind.short_label(),
-                                                    if store.mask_addresses {
-                                                        mask_host(
-                                                            &self
-                                                                .draft
-                                                                .advanced
-                                                                .proxy
-                                                                .display_endpoint(),
-                                                        )
-                                                    } else {
-                                                        self.draft.advanced.proxy.display_endpoint()
-                                                    }
-                                                ),
-                                            ));
-                                        }
-                                    }
-                                    ui.label("Port:");
                                     ui.add(
-                                        egui::DragValue::new(&mut self.draft.advanced.proxy.port)
-                                            .range(1..=65535),
-                                    );
+                                        egui::Label::new(RichText::new(&cfg_name).strong())
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(&cfg_name);
                                 },
                             );
-                        });
-                        ui.end_row();
+                            ui.end_row();
 
-                        let user_lbl = if self.draft.advanced.proxy.kind == ProxyKind::Socks4 {
-                            "UserID:"
-                        } else {
-                            "Username:"
-                        };
-                        ui.add_enabled_ui(enabled, |ui| {
-                            ui.label(user_lbl);
-                        });
-                        ui.add_enabled_ui(enabled, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.draft.advanced.proxy.username)
-                                    .password(store.mask_addresses)
-                                    .hint_text("Optional")
-                                    .desired_width(grid_val_w),
+                            ui.label("Endpoint:");
+                            let ep_display = if store.mask_addresses {
+                                mask_host(&self.draft.advanced.wireguard.endpoint)
+                            } else {
+                                self.draft.advanced.wireguard.endpoint.clone()
+                            };
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(grid_val_w, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(grid_val_w);
+                                    ui.add(egui::Label::new(&ep_display).truncate())
+                                        .on_hover_text(&ep_display);
+                                },
                             );
-                        });
-                        ui.end_row();
+                            ui.end_row();
 
-                        if self.draft.advanced.proxy.kind != ProxyKind::Socks4 {
-                            ui.add_enabled_ui(enabled, |ui| {
-                                ui.label("Password:");
+                            ui.label("Tunnel IP:");
+                            let addr_str = if store.mask_addresses {
+                                "•••.•••.•••.•••".to_owned()
+                            } else {
+                                self.draft.advanced.wireguard.addresses.join(", ")
+                            };
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(grid_val_w, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(grid_val_w);
+                                    ui.add(egui::Label::new(&addr_str).truncate())
+                                        .on_hover_text(&addr_str);
+                                },
+                            );
+                            ui.end_row();
+
+                            ui.label("Peer Key:");
+                            let pk_preview =
+                                short_key_preview(&self.draft.advanced.wireguard.peer_public_key);
+                            ui.horizontal(|ui| {
+                                ui.monospace(RichText::new(pk_preview).size(11.0));
+                                if self.draft.advanced.wireguard.has_preshared_key {
+                                    ui.label(
+                                        RichText::new("+ PSK")
+                                            .small()
+                                            .color(Color32::from_rgb(72, 185, 120)),
+                                    );
+                                }
                             });
-                            ui.add_enabled_ui(enabled, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(grid_val_w, 22.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.set_max_width(grid_val_w);
-                                        let pw_w = (grid_val_w - 52.0).max(120.0);
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.proxy_password_input,
-                                            )
-                                            .password(!self.proxy_show_password)
-                                            .hint_text(if self.proxy_password_loaded_from_keyring {
-                                                "Saved in OS Keyring"
-                                            } else {
-                                                "Optional (stored in OS Keyring)"
-                                            })
-                                            .desired_width(pw_w),
-                                        );
-                                        let eye = if self.proxy_show_password {
-                                            "Hide"
-                                        } else {
-                                            "Show"
-                                        };
-                                        if ui.button(eye).clicked() {
-                                            self.proxy_show_password = !self.proxy_show_password;
-                                        }
-                                    },
+                            ui.end_row();
+
+                            ui.label("Private Key:");
+                            let key_state = if !self.wg_secrets.private_key.is_empty() {
+                                if self.wg_key_loaded_from_keyring {
+                                    (true, "Saved in OS Keyring")
+                                } else {
+                                    (true, "Loaded (will save to OS Keyring)")
+                                }
+                            } else {
+                                (false, "Missing — reload .conf file")
+                            };
+                            ui.label(
+                                RichText::new(key_state.1)
+                                    .color(if key_state.0 {
+                                        Color32::from_rgb(40, 165, 90)
+                                    } else {
+                                        Color32::from_rgb(220, 75, 75)
+                                    })
+                                    .small(),
+                            );
+                            ui.end_row();
+
+                            if !self.draft.advanced.wireguard.dns.is_empty() {
+                                ui.label("Tunnel DNS:");
+                                let dns_str = if store.mask_addresses {
+                                    "•••.•••.•••.•••".to_owned()
+                                } else {
+                                    self.draft.advanced.wireguard.dns.join(", ")
+                                };
+                                ui.label(dns_str);
+                                ui.end_row();
+                            }
+
+                            ui.label("MTU / Keep:");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.draft.advanced.wireguard.mtu)
+                                        .range(576..=1500),
+                                );
+                                ui.label(RichText::new("bytes   Keepalive:").weak().small());
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.draft.advanced.wireguard.persistent_keepalive,
+                                    )
+                                    .range(0..=300)
+                                    .suffix("s"),
                                 );
                             });
                             ui.end_row();
-                        }
-                    });
+                        });
 
-                if self.draft.advanced.proxy.kind == ProxyKind::Https {
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.draft.advanced.proxy.accept_invalid_cert,
-                        "Allow self-signed / untrusted HTTPS proxy certificate",
-                    );
-                }
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let can_test = self.draft.advanced.proxy.is_enabled();
+                    ui.add_space(8.0);
+                    let can_test = self.draft.advanced.wireguard.is_configured()
+                        && !self.wg_secrets.private_key.is_empty();
                     if ui
-                        .add_enabled(can_test, egui::Button::new("Test Proxy"))
+                        .add_enabled(can_test, egui::Button::new("Test WireGuard"))
                         .on_hover_text(
-                            "Connect through this proxy to the remote computer (or test proxy reachability if Computer is blank)",
+                            "Run a real WireGuard Noise handshake and test reachability to the remote computer",
                         )
                         .clicked()
                     {
-                        actions.push(LauncherAction::TestProxy);
+                        actions.push(LauncherAction::TestWireGuard);
                     }
-                    if self.proxy_password_loaded_from_keyring
-                        && ui.small_button("Clear saved proxy pass").clicked()
-                    {
-                        actions.push(LauncherAction::ClearSavedProxyPassword);
-                    }
-                });
-                if let Some((ok, text)) = &self.proxy_test_status {
-                    ui.add_space(4.0);
+                }
+
+                if let Some((ok, text)) = &self.wg_test_status {
+                    ui.add_space(6.0);
                     let col = if *ok {
                         Color32::from_rgb(40, 165, 90)
                     } else {
@@ -1839,13 +1850,16 @@ impl LauncherState {
                 }
 
                 ui.add_space(6.0);
-                ui.label(
-                RichText::new(
-                    "SOCKS5 and SOCKS4a resolve remote hostnames through the proxy (zero DNS leak). Proxy passwords are saved securely in your OS Keyring, never in plain text.",
-                )
-                .weak()
-                .size(11.0),
-            );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Runs entirely in-process (userspace WireGuard): only your Rustop RDP connection uses the tunnel, without changing Windows/OS VPN routes. Private keys stay strictly in your OS Keyring.",
+                        )
+                        .weak()
+                        .size(11.0),
+                    )
+                    .wrap(),
+                );
             },
         );
     }

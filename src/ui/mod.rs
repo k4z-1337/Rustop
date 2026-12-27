@@ -18,7 +18,6 @@ use crate::keymap::{
 };
 use crate::privacy::{apply_capture_protection, mask_host, safe_window_title};
 use crate::profile::{ConnectionProfile, ProfileStore, ScalingMode, ThemePreference};
-use crate::proxy::probe_proxy_latency;
 use crate::rdp_file::{export_rdp_file, import_rdp_file};
 use crate::session::{
     ActiveSession, CertTrustDecision, CertTrustPrompt, SessionCredentials, SessionState,
@@ -27,6 +26,7 @@ use crate::session::{
 use crate::ui::launcher::{COMPACT_SIZE, EXPANDED_SIZE, LauncherAction, LauncherState};
 use crate::ui::viewer::{ViewerAction, show_session_viewer};
 use crate::win_hook::{HookCaptureMode, SystemKeyboardHook};
+use crate::wireguard::{WireGuardSecrets, parse_wireguard_conf, probe_wireguard_tunnel};
 use crate::wol::{probe_tcp_latency, send_wake_on_lan};
 
 const CRED_PROMPT_SIZE: [f32; 2] = [476.0, 325.0];
@@ -44,7 +44,7 @@ struct PendingCredentialPrompt {
     domain: String,
     password: String,
     gateway_password: String,
-    proxy_password: String,
+    wireguard_secrets: WireGuardSecrets,
     show_password: bool,
     save_to_keyring: bool,
     needs_gateway_password: bool,
@@ -88,11 +88,11 @@ pub struct RustopApp {
     // Remembers windowed session size so exiting Full Screen restores cleanly instead of reverting to compact launcher size
     last_windowed_session_size: Vec2,
 
-    // Async TCP ping & Proxy probe result channels
+    // Async TCP ping & WireGuard probe result channels
     ping_tx: std::sync::mpsc::Sender<(bool, String)>,
     ping_rx: std::sync::mpsc::Receiver<(bool, String)>,
-    proxy_test_tx: std::sync::mpsc::Sender<(bool, String)>,
-    proxy_test_rx: std::sync::mpsc::Receiver<(bool, String)>,
+    wg_test_tx: std::sync::mpsc::Sender<(bool, String)>,
+    wg_test_rx: std::sync::mpsc::Receiver<(bool, String)>,
 
     // One-shot startup auto-connect (for `rustop /v:...` or `rustop file.rdp`)
     startup_auto_connect: bool,
@@ -157,14 +157,9 @@ impl RustopApp {
         if !cli.public_mode {
             load_keyring_passwords_into_launcher(&mut launcher);
         }
-        // Auto-migrate any legacy inline `host:port:user:pass` pasted into `proxy.host`
-        if let Some(inline_pw) = launcher.draft.advanced.proxy.normalize_inline_host()
-            && launcher.proxy_password_input.is_empty()
-        {
-            launcher.proxy_password_input = inline_pw;
-        }
-        if let Some(cli_proxy_pw) = cli.proxy_password() {
-            launcher.proxy_password_input = cli_proxy_pw;
+        if let Some(cli_wg_secrets) = cli.wireguard_secrets() {
+            launcher.wg_secrets = cli_wg_secrets;
+            launcher.wg_key_loaded_from_keyring = false;
         }
         if !cli.public_mode {
             sync_jump_list(&store);
@@ -172,7 +167,7 @@ impl RustopApp {
 
         let (cert_prompt_tx, cert_prompt_rx) = std::sync::mpsc::channel();
         let (ping_tx, ping_rx) = std::sync::mpsc::channel();
-        let (proxy_test_tx, proxy_test_rx) = std::sync::mpsc::channel();
+        let (wg_test_tx, wg_test_rx) = std::sync::mpsc::channel();
         let kbd_hook = SystemKeyboardHook::new(cc.egui_ctx.clone());
         let initial_protect = store.protect_from_capture;
 
@@ -201,8 +196,8 @@ impl RustopApp {
             last_windowed_session_size: Vec2::new(1280.0, 760.0),
             ping_tx,
             ping_rx,
-            proxy_test_tx,
-            proxy_test_rx,
+            wg_test_tx,
+            wg_test_rx,
             startup_auto_connect,
             kbd_hook,
         })
@@ -299,9 +294,11 @@ impl RustopApp {
         self.launcher.draft = ConnectionProfile::default();
         self.launcher.password_input.clear();
         self.launcher.gateway_password_input.clear();
-        self.launcher.proxy_password_input.clear();
-        self.launcher.proxy_password_loaded_from_keyring = false;
-        self.launcher.proxy_test_status = None;
+        self.launcher.wg_secrets = WireGuardSecrets::default();
+        self.launcher.wg_key_loaded_from_keyring = false;
+        self.launcher.wg_paste_input.clear();
+        self.launcher.wg_show_paste_box = false;
+        self.launcher.wg_test_status = None;
         self.launcher.password_loaded_from_keyring = false;
         self.launcher.ping_status = None;
         self.launcher.status_banner = Some((
@@ -310,6 +307,8 @@ impl RustopApp {
                 "Cleared all saved profiles, recent hosts, trusted certificates, and {creds_removed} saved keyring credential(s)."
             ),
         ));
+        let sz = self.desired_launcher_size();
+        self.ensure_compact_size(ctx, sz);
         self.sync_window_title(ctx);
     }
 
@@ -330,10 +329,62 @@ impl RustopApp {
             COMPACT_SIZE
         } else if self.launcher.show_options {
             EXPANDED_SIZE
-        } else if self.launcher.draft.advanced.proxy.is_enabled() {
+        } else if self.launcher.draft.advanced.wireguard.is_active() {
             [COMPACT_SIZE[0], COMPACT_SIZE[1] + 24.0]
         } else {
             COMPACT_SIZE
+        }
+    }
+
+    fn apply_wireguard_conf_text(
+        &mut self,
+        ctx: &egui::Context,
+        conf_text: &str,
+        config_name: Option<String>,
+    ) {
+        match parse_wireguard_conf(conf_text, config_name) {
+            Ok(parsed) => {
+                let summary = if self.store.mask_addresses {
+                    mask_host(&parsed.settings.endpoint)
+                } else {
+                    parsed.settings.display_summary()
+                };
+                self.launcher.draft.advanced.wireguard = parsed.settings;
+                self.launcher.wg_secrets = parsed.secrets;
+                self.launcher.wg_key_loaded_from_keyring = false;
+
+                // Persist keys to OS Keyring right away if profile is saved & not in /public mode
+                if !self.public_mode && self.launcher.draft.general.save_credentials {
+                    let id = self.launcher.draft.id;
+                    if CredentialStore::set_wg_private_key(
+                        id,
+                        &self.launcher.wg_secrets.private_key,
+                    )
+                    .is_ok()
+                    {
+                        self.launcher.wg_key_loaded_from_keyring = true;
+                    }
+                    if !self.launcher.wg_secrets.preshared_key.is_empty() {
+                        let _ = CredentialStore::set_wg_preshared_key(
+                            id,
+                            &self.launcher.wg_secrets.preshared_key,
+                        );
+                    } else {
+                        let _ = CredentialStore::delete_wg_preshared_key(id);
+                    }
+                }
+
+                let msg = format!("Loaded WireGuard config ({summary}).");
+                self.launcher.wg_test_status = Some((true, msg.clone()));
+                self.launcher.status_banner = Some((true, msg));
+                let sz = self.desired_launcher_size();
+                self.ensure_compact_size(ctx, sz);
+            }
+            Err(err) => {
+                let msg = format!("Invalid WireGuard config: {err:#}");
+                self.launcher.wg_test_status = Some((false, msg.clone()));
+                self.launcher.status_banner = Some((false, msg));
+            }
         }
     }
 
@@ -343,13 +394,22 @@ impl RustopApp {
         profile: ConnectionProfile,
         rdp_password: String,
         gateway_password: String,
-        proxy_password: String,
+        wireguard_secrets: WireGuardSecrets,
         error_message: Option<String>,
     ) {
         let (host, _) = profile.general.resolved_host_port();
         if host.is_empty() {
             self.launcher.status_banner =
                 Some((false, "Enter a remote computer name first.".to_owned()));
+            return;
+        }
+        if profile.advanced.wireguard.is_active() && wireguard_secrets.private_key.trim().is_empty()
+        {
+            self.launcher.status_banner = Some((
+                false,
+                "WireGuard PrivateKey is missing — open Options → WireGuard and reload your .conf file."
+                    .to_owned(),
+            ));
             return;
         }
 
@@ -374,7 +434,7 @@ impl RustopApp {
                     rdp_password
                 },
                 gateway_password,
-                proxy_password,
+                wireguard_secrets,
                 show_password: false,
                 save_to_keyring: profile.general.save_credentials && !self.public_mode,
                 needs_gateway_password: needs_gw_pw,
@@ -392,7 +452,7 @@ impl RustopApp {
             SessionCredentials {
                 rdp_password,
                 gateway_password,
-                proxy_password,
+                wireguard_secrets,
             },
         );
     }
@@ -518,7 +578,7 @@ impl RustopApp {
                             profile,
                             String::new(),
                             self.launcher.gateway_password_input.clone(),
-                            self.launcher.proxy_password_input.clone(),
+                            self.launcher.wg_secrets.clone(),
                             Some(friendly_auth_msg),
                         );
                     } else {
@@ -579,12 +639,6 @@ impl RustopApp {
             p.id = Uuid::new_v4();
             self.launcher.draft.id = p.id;
         }
-        if let Some(inline_pw) = p.advanced.proxy.normalize_inline_host() {
-            if self.launcher.proxy_password_input.is_empty() {
-                self.launcher.proxy_password_input = inline_pw;
-            }
-            self.launcher.draft.advanced.proxy = p.advanced.proxy.clone();
-        }
         if p.name.trim().is_empty() {
             p.name = p.display_title();
         }
@@ -609,11 +663,19 @@ impl RustopApp {
                     &self.launcher.gateway_password_input,
                 );
             }
-            if !self.launcher.proxy_password_input.is_empty()
-                && CredentialStore::set_proxy_password(p.id, &self.launcher.proxy_password_input)
+            if !self.launcher.wg_secrets.private_key.is_empty()
+                && CredentialStore::set_wg_private_key(p.id, &self.launcher.wg_secrets.private_key)
                     .is_ok()
             {
-                self.launcher.proxy_password_loaded_from_keyring = true;
+                self.launcher.wg_key_loaded_from_keyring = true;
+            }
+            if !self.launcher.wg_secrets.preshared_key.is_empty() {
+                let _ = CredentialStore::set_wg_preshared_key(
+                    p.id,
+                    &self.launcher.wg_secrets.preshared_key,
+                );
+            } else {
+                let _ = CredentialStore::delete_wg_preshared_key(p.id);
             }
         }
 
@@ -636,12 +698,6 @@ impl RustopApp {
         for action in actions {
             match action {
                 LauncherAction::Connect => {
-                    if let Some(inline_pw) =
-                        self.launcher.draft.advanced.proxy.normalize_inline_host()
-                        && self.launcher.proxy_password_input.is_empty()
-                    {
-                        self.launcher.proxy_password_input = inline_pw;
-                    }
                     let mut profile = self.launcher.draft.clone();
                     let (host, port) = profile.general.resolved_host_port();
                     // Align with any existing saved profile for this host:port so keyring credentials match
@@ -665,17 +721,19 @@ impl RustopApp {
                             self.launcher.password_input = saved_pw;
                             self.launcher.password_loaded_from_keyring = true;
                         }
-                        if self.launcher.proxy_password_input.is_empty()
-                            && let Some(saved_px_pw) =
-                                CredentialStore::get_proxy_password(existing.id)
+                        if self.launcher.wg_secrets.private_key.is_empty()
+                            && let Some(saved_wg) = CredentialStore::get_wg_private_key(existing.id)
                         {
-                            self.launcher.proxy_password_input = saved_px_pw;
-                            self.launcher.proxy_password_loaded_from_keyring = true;
+                            self.launcher.wg_secrets.private_key = saved_wg;
+                            self.launcher.wg_secrets.preshared_key =
+                                CredentialStore::get_wg_preshared_key(existing.id)
+                                    .unwrap_or_default();
+                            self.launcher.wg_key_loaded_from_keyring = true;
                         }
                     }
                     let pw = self.launcher.password_input.clone();
                     let gw_pw = self.launcher.gateway_password_input.clone();
-                    let px_pw = self.launcher.proxy_password_input.clone();
+                    let wg_sec = self.launcher.wg_secrets.clone();
                     if profile.general.save_credentials && !self.public_mode && !pw.is_empty() {
                         if let Err(err) = CredentialStore::set_rdp_password(profile.id, &pw) {
                             warn!(%err, "Failed to save RDP password to OS Keyring");
@@ -688,12 +746,19 @@ impl RustopApp {
                     }
                     if profile.general.save_credentials
                         && !self.public_mode
-                        && !px_pw.is_empty()
-                        && CredentialStore::set_proxy_password(profile.id, &px_pw).is_ok()
+                        && !wg_sec.private_key.is_empty()
+                        && CredentialStore::set_wg_private_key(profile.id, &wg_sec.private_key)
+                            .is_ok()
                     {
-                        self.launcher.proxy_password_loaded_from_keyring = true;
+                        self.launcher.wg_key_loaded_from_keyring = true;
+                        if !wg_sec.preshared_key.is_empty() {
+                            let _ = CredentialStore::set_wg_preshared_key(
+                                profile.id,
+                                &wg_sec.preshared_key,
+                            );
+                        }
                     }
-                    self.initiate_connect(ctx, profile, pw, gw_pw, px_pw, None);
+                    self.initiate_connect(ctx, profile, pw, gw_pw, wg_sec, None);
                 }
                 LauncherAction::ComputerChanged => {
                     let typed_computer = self.launcher.draft.general.computer.clone();
@@ -722,12 +787,11 @@ impl RustopApp {
                         self.launcher.draft.general.domain.clear();
                         self.launcher.password_input.clear();
                         self.launcher.gateway_password_input.clear();
-                        self.launcher.proxy_password_input.clear();
-                        self.launcher.proxy_password_loaded_from_keyring = false;
-                        self.launcher.proxy_test_status = None;
                         self.launcher.password_loaded_from_keyring = false;
                         self.launcher.ping_status = None;
                     }
+                    let sz = self.desired_launcher_size();
+                    self.ensure_compact_size(ctx, sz);
                 }
                 LauncherAction::SaveProfile => self.save_current_profile(false),
                 LauncherAction::SaveProfileAs => self.save_current_profile(true),
@@ -735,25 +799,24 @@ impl RustopApp {
                     self.launcher.draft = ConnectionProfile::default();
                     self.launcher.password_input.clear();
                     self.launcher.gateway_password_input.clear();
-                    self.launcher.proxy_password_input.clear();
-                    self.launcher.proxy_password_loaded_from_keyring = false;
-                    self.launcher.proxy_test_status = None;
+                    self.launcher.wg_secrets = WireGuardSecrets::default();
+                    self.launcher.wg_key_loaded_from_keyring = false;
+                    self.launcher.wg_paste_input.clear();
+                    self.launcher.wg_show_paste_box = false;
+                    self.launcher.wg_test_status = None;
                     self.launcher.password_loaded_from_keyring = false;
                     self.launcher.ping_status = None;
                     self.launcher.status_banner = None;
+                    let sz = self.desired_launcher_size();
+                    self.ensure_compact_size(ctx, sz);
                 }
                 LauncherAction::SelectProfile(id) => {
                     if let Some(p) = self.store.profiles.iter().find(|p| p.id == id).cloned() {
                         self.launcher.draft = p;
                         self.launcher.ping_status = None;
+                        self.launcher.wg_test_status = None;
                         self.launcher.status_banner = None;
                         load_keyring_passwords_into_launcher(&mut self.launcher);
-                        if let Some(inline_pw) =
-                            self.launcher.draft.advanced.proxy.normalize_inline_host()
-                            && self.launcher.proxy_password_input.is_empty()
-                        {
-                            self.launcher.proxy_password_input = inline_pw;
-                        }
                         let sz = self.desired_launcher_size();
                         self.ensure_compact_size(ctx, sz);
                     }
@@ -839,25 +902,37 @@ impl RustopApp {
                     if host.is_empty() {
                         self.launcher.ping_status =
                             Some((false, "Enter a computer first.".to_owned()));
-                    } else if self.launcher.draft.advanced.proxy.is_enabled() {
-                        self.launcher.ping_status = Some((true, "Pinging via proxy...".to_owned()));
+                    } else if self.launcher.draft.advanced.wireguard.is_active() {
+                        self.launcher.ping_status =
+                            Some((true, "Pinging via WireGuard...".to_owned()));
                         let tx = self.ping_tx.clone();
                         let ctx_clone = ctx.clone();
-                        let proxy = self.launcher.draft.advanced.proxy.clone();
-                        let px_pw = self.launcher.proxy_password_input.clone();
+                        let wg = self.launcher.draft.advanced.wireguard.clone();
+                        let wg_sec = self.launcher.wg_secrets.clone();
                         self.rt.spawn(async move {
-                            let res = match probe_proxy_latency(
-                                &proxy,
-                                &px_pw,
+                            let res = match probe_wireguard_tunnel(
+                                &wg,
+                                &wg_sec,
                                 &host,
                                 port,
-                                Duration::from_secs(8),
+                                Duration::from_secs(10),
                             )
                             .await
                             {
-                                Ok((rtt, _)) => (
+                                Ok((hs_rtt, Some(tcp_rtt))) => (
                                     true,
-                                    format!("OK via proxy ({:.1} ms)", rtt.as_secs_f64() * 1000.0),
+                                    format!(
+                                        "OK via WireGuard (WG {:.0} ms, RDP {:.0} ms)",
+                                        hs_rtt.as_secs_f64() * 1000.0,
+                                        tcp_rtt.as_secs_f64() * 1000.0
+                                    ),
+                                ),
+                                Ok((hs_rtt, None)) => (
+                                    true,
+                                    format!(
+                                        "WireGuard OK ({:.0} ms)",
+                                        hs_rtt.as_secs_f64() * 1000.0
+                                    ),
                                 ),
                                 Err(err) => (false, format!("{err:#}")),
                             };
@@ -880,39 +955,78 @@ impl RustopApp {
                         });
                     }
                 }
-                LauncherAction::TestProxy => {
-                    let proxy = self.launcher.draft.advanced.proxy.clone();
-                    if !proxy.is_enabled() {
-                        self.launcher.proxy_test_status = Some((
-                            false,
-                            "Select a proxy type and enter a proxy server.".to_owned(),
-                        ));
+                LauncherAction::LoadWireGuardConf => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("WireGuard Config", &["conf", "wg", "txt"])
+                        .pick_file()
+                    {
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => {
+                                let name =
+                                    path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+                                self.apply_wireguard_conf_text(ctx, &text, name);
+                            }
+                            Err(err) => {
+                                let msg = format!("Could not read WireGuard file: {err}");
+                                self.launcher.wg_test_status = Some((false, msg.clone()));
+                                self.launcher.status_banner = Some((false, msg));
+                            }
+                        }
+                    }
+                }
+                LauncherAction::ApplyWireGuardConfText(text) => {
+                    self.apply_wireguard_conf_text(ctx, &text, Some("pasted.conf".to_owned()));
+                }
+                LauncherAction::RemoveWireGuardConf => {
+                    let id = self.launcher.draft.id;
+                    let _ = CredentialStore::delete_wg_private_key(id);
+                    let _ = CredentialStore::delete_wg_preshared_key(id);
+                    self.launcher.draft.advanced.wireguard = Default::default();
+                    self.launcher.wg_secrets = WireGuardSecrets::default();
+                    self.launcher.wg_key_loaded_from_keyring = false;
+                    self.launcher.wg_test_status =
+                        Some((true, "Removed WireGuard config.".to_owned()));
+                    let sz = self.desired_launcher_size();
+                    self.ensure_compact_size(ctx, sz);
+                }
+                LauncherAction::TestWireGuard => {
+                    let wg = self.launcher.draft.advanced.wireguard.clone();
+                    let wg_sec = self.launcher.wg_secrets.clone();
+                    if !wg.is_configured() || wg_sec.private_key.trim().is_empty() {
+                        self.launcher.wg_test_status =
+                            Some((false, "Load a valid WireGuard .conf file first.".to_owned()));
                     } else {
                         let (target_host, target_port) =
                             self.launcher.draft.general.resolved_host_port();
-                        let px_pw = self.launcher.proxy_password_input.clone();
-                        let tx = self.proxy_test_tx.clone();
+                        let tx = self.wg_test_tx.clone();
                         let ctx_clone = ctx.clone();
-                        self.launcher.proxy_test_status =
-                            Some((true, "Testing proxy...".to_owned()));
+                        self.launcher.wg_test_status =
+                            Some((true, "Running WireGuard handshake...".to_owned()));
                         self.rt.spawn(async move {
-                            let res = match probe_proxy_latency(
-                                &proxy,
-                                &px_pw,
+                            let res = match probe_wireguard_tunnel(
+                                &wg,
+                                &wg_sec,
                                 &target_host,
                                 target_port,
                                 Duration::from_secs(10),
                             )
                             .await
                             {
-                                Ok((rtt, tunneled_to_target)) => {
-                                    let ms = rtt.as_secs_f64() * 1000.0;
-                                    if tunneled_to_target {
-                                        (true, format!("Proxy OK → target ({ms:.1} ms)"))
-                                    } else {
-                                        (true, format!("Proxy reachable ({ms:.1} ms)"))
-                                    }
-                                }
+                                Ok((hs_rtt, Some(tcp_rtt))) => (
+                                    true,
+                                    format!(
+                                        "WireGuard handshake OK ({:.0} ms) → target reachable ({:.0} ms)",
+                                        hs_rtt.as_secs_f64() * 1000.0,
+                                        tcp_rtt.as_secs_f64() * 1000.0
+                                    ),
+                                ),
+                                Ok((hs_rtt, None)) => (
+                                    true,
+                                    format!(
+                                        "WireGuard handshake OK ({:.0} ms)",
+                                        hs_rtt.as_secs_f64() * 1000.0
+                                    ),
+                                ),
                                 Err(err) => (false, format!("{err:#}")),
                             };
                             let _ = tx.send(res);
@@ -942,19 +1056,11 @@ impl RustopApp {
                     CredentialStore::delete_all_for_profile(id);
                     self.launcher.password_input.clear();
                     self.launcher.gateway_password_input.clear();
-                    self.launcher.proxy_password_input.clear();
-                    self.launcher.proxy_password_loaded_from_keyring = false;
+                    self.launcher.wg_secrets = WireGuardSecrets::default();
+                    self.launcher.wg_key_loaded_from_keyring = false;
                     self.launcher.password_loaded_from_keyring = false;
                     self.launcher.status_banner =
-                        Some((true, "Removed saved credentials.".to_owned()));
-                }
-                LauncherAction::ClearSavedProxyPassword => {
-                    let id = self.launcher.draft.id;
-                    let _ = CredentialStore::delete_proxy_password(id);
-                    self.launcher.proxy_password_input.clear();
-                    self.launcher.proxy_password_loaded_from_keyring = false;
-                    self.launcher.proxy_test_status =
-                        Some((true, "Removed saved proxy password.".to_owned()));
+                        Some((true, "Removed saved credentials & keys.".to_owned()));
                 }
                 LauncherAction::OpenHelp => {
                     self.show_help_modal = true;
@@ -1327,14 +1433,20 @@ impl RustopApp {
                             &cred_prompt.gateway_password,
                         );
                     }
-                    if !cred_prompt.proxy_password.is_empty()
-                        && CredentialStore::set_proxy_password(
+                    if !cred_prompt.wireguard_secrets.private_key.is_empty()
+                        && CredentialStore::set_wg_private_key(
                             profile.id,
-                            &cred_prompt.proxy_password,
+                            &cred_prompt.wireguard_secrets.private_key,
                         )
                         .is_ok()
                     {
-                        self.launcher.proxy_password_loaded_from_keyring = true;
+                        self.launcher.wg_key_loaded_from_keyring = true;
+                        if !cred_prompt.wireguard_secrets.preshared_key.is_empty() {
+                            let _ = CredentialStore::set_wg_preshared_key(
+                                profile.id,
+                                &cred_prompt.wireguard_secrets.preshared_key,
+                            );
+                        }
                     }
                 } else {
                     CredentialStore::delete_all_for_profile(profile.id);
@@ -1343,8 +1455,6 @@ impl RustopApp {
                         self.launcher.draft.general.save_credentials = false;
                         self.launcher.password_input.clear();
                         self.launcher.gateway_password_input.clear();
-                        self.launcher.proxy_password_input.clear();
-                        self.launcher.proxy_password_loaded_from_keyring = false;
                         self.launcher.password_loaded_from_keyring = false;
                     }
                 }
@@ -1358,7 +1468,7 @@ impl RustopApp {
                 SessionCredentials {
                     rdp_password: cred_prompt.password,
                     gateway_password: cred_prompt.gateway_password,
-                    proxy_password: cred_prompt.proxy_password,
+                    wireguard_secrets: cred_prompt.wireguard_secrets,
                 },
             );
         } else if cancel {
@@ -1962,8 +2072,51 @@ impl eframe::App for RustopApp {
         while let Ok(res) = self.ping_rx.try_recv() {
             self.launcher.ping_status = Some(res);
         }
-        while let Ok(res) = self.proxy_test_rx.try_recv() {
-            self.launcher.proxy_test_status = Some(res);
+        while let Ok(res) = self.wg_test_rx.try_recv() {
+            self.launcher.wg_test_status = Some(res);
+        }
+
+        // Drag-and-drop WireGuard `.conf` (or `.rdp`) files directly onto the Launcher window!
+        if matches!(self.active_view, ActiveView::Launcher)
+            && self.active_cert_prompt.is_none()
+            && self.pending_cred_prompt.is_none()
+            && self.connecting_session.is_none()
+        {
+            let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+            for file in dropped_files {
+                let path = file.path().to_path_buf();
+                let fname = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+
+                let lower_name = fname.as_deref().unwrap_or("").to_ascii_lowercase();
+                if lower_name.ends_with(".rdp") {
+                    match import_rdp_file(&path) {
+                        Ok(prof) => {
+                            let title = prof.display_title();
+                            self.launcher.draft = prof;
+                            self.launcher.status_banner =
+                                Some((true, format!("Loaded .rdp settings for '{title}'.")));
+                        }
+                        Err(err) => {
+                            self.launcher.status_banner =
+                                Some((false, format!("Open .rdp failed: {err}")));
+                        }
+                    }
+                } else {
+                    let content_res = if path.exists() {
+                        std::fs::read_to_string(&path).map_err(|e| e.to_string())
+                    } else {
+                        file.bytes()
+                            .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()))
+                    };
+                    match content_res {
+                        Ok(text) => self.apply_wireguard_conf_text(&ctx, &text, fname),
+                        Err(err) => {
+                            self.launcher.status_banner =
+                                Some((false, format!("Could not read dropped file: {err}")));
+                        }
+                    }
+                }
+            }
         }
 
         // Pull interactive certificate verification prompt if one arrived during handshake
@@ -1982,8 +2135,8 @@ impl eframe::App for RustopApp {
             let profile = self.launcher.draft.clone();
             let pw = self.launcher.password_input.clone();
             let gw_pw = self.launcher.gateway_password_input.clone();
-            let px_pw = self.launcher.proxy_password_input.clone();
-            self.initiate_connect(&ctx, profile, pw, gw_pw, px_pw, None);
+            let wg_sec = self.launcher.wg_secrets.clone();
+            self.initiate_connect(&ctx, profile, pw, gw_pw, wg_sec, None);
         }
 
         self.render_top_tab_bar(ui);
@@ -2081,9 +2234,19 @@ impl eframe::App for RustopApp {
                                     .unwrap_or_else(|| {
                                         self.launcher.gateway_password_input.clone()
                                     });
-                                let px_pw = CredentialStore::get_proxy_password(profile.id)
-                                    .unwrap_or_else(|| self.launcher.proxy_password_input.clone());
-                                self.initiate_connect(&ctx, profile, pw, gw_pw, px_pw, None);
+                                let wg_sec = WireGuardSecrets {
+                                    private_key: CredentialStore::get_wg_private_key(profile.id)
+                                        .unwrap_or_else(|| {
+                                            self.launcher.wg_secrets.private_key.clone()
+                                        }),
+                                    preshared_key: CredentialStore::get_wg_preshared_key(
+                                        profile.id,
+                                    )
+                                    .unwrap_or_else(|| {
+                                        self.launcher.wg_secrets.preshared_key.clone()
+                                    }),
+                                };
+                                self.initiate_connect(&ctx, profile, pw, gw_pw, wg_sec, None);
                             }
                         }
                         ViewerAction::BackToLauncher => {
@@ -2101,6 +2264,31 @@ impl eframe::App for RustopApp {
         }
 
         self.render_utility_modals(&ctx);
+
+        // Visual drag-and-drop highlight when hovering a WireGuard `.conf` or `.rdp` file over Launcher
+        if matches!(self.active_view, ActiveView::Launcher)
+            && !ctx.input(|i| i.raw.hovered_files.is_empty())
+        {
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.make_persistent_id("wg_drop_overlay"),
+            ));
+            painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(16, 26, 44, 215));
+            painter.rect_stroke(
+                rect.shrink(12.0),
+                8.0,
+                Stroke::new(2.0, Color32::from_rgb(72, 205, 130)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop WireGuard .conf file to load tunnel",
+                egui::FontId::proportional(16.0),
+                Color32::WHITE,
+            );
+        }
     }
 
     fn on_exit(&mut self) {
@@ -2127,12 +2315,14 @@ fn load_keyring_passwords_into_launcher(launcher: &mut LauncherState) {
     } else {
         launcher.gateway_password_input.clear();
     }
-    if let Some(px) = CredentialStore::get_proxy_password(launcher.draft.id) {
-        launcher.proxy_password_input = px;
-        launcher.proxy_password_loaded_from_keyring = true;
+    if let Some(wg_priv) = CredentialStore::get_wg_private_key(launcher.draft.id) {
+        launcher.wg_secrets.private_key = wg_priv;
+        launcher.wg_secrets.preshared_key =
+            CredentialStore::get_wg_preshared_key(launcher.draft.id).unwrap_or_default();
+        launcher.wg_key_loaded_from_keyring = true;
     } else {
-        launcher.proxy_password_input.clear();
-        launcher.proxy_password_loaded_from_keyring = false;
+        launcher.wg_secrets = WireGuardSecrets::default();
+        launcher.wg_key_loaded_from_keyring = false;
     }
 }
 

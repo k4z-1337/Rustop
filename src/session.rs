@@ -33,14 +33,14 @@ use crate::profile::{
     AudioPlaybackSetting, AudioQualitySetting, ConnectionProfile, ConnectionSpeed,
     DriveRedirectMode, GatewayMode, ProfileStore, RemoteGuardSetting, ScalingMode, ServerAuthLevel,
 };
-use crate::proxy::LocalProxyTunnel;
+use crate::wireguard::{LocalWireGuardTunnel, WireGuardSecrets};
 
 /// Runtime credentials supplied for a single session (never persisted in profiles).
 #[derive(Debug, Clone, Default)]
 pub struct SessionCredentials {
     pub rdp_password: String,
     pub gateway_password: String,
-    pub proxy_password: String,
+    pub wireguard_secrets: WireGuardSecrets,
 }
 
 /// Decision returned by the user in the interactive Certificate Trust modal.
@@ -646,7 +646,7 @@ pub struct ActiveSession {
     pub texture: Option<egui::TextureHandle>,
     pub last_pointer_gen: u64,
     pub cached_cursor_state: CachedCursorState,
-    _proxy_tunnel: Option<LocalProxyTunnel>,
+    _wg_tunnel: Option<LocalWireGuardTunnel>,
     #[cfg(windows)]
     _win_clipboard: Option<ironrdp_cliprdr_native::WinClipboard>,
     #[cfg(windows)]
@@ -671,13 +671,13 @@ impl ActiveSession {
             bail!("Computer address cannot be empty");
         }
 
-        // Start a per-session local loopback proxy tunnel when SOCKS5/SOCKS4/HTTP/HTTPS proxy is configured
+        // Start a per-session userspace WireGuard tunnel when WireGuard is enabled on this profile
         let timeout = Duration::from_secs(profile.advanced.connection_timeout_secs.clamp(5, 300));
-        let proxy_tunnel = if profile.advanced.proxy.is_enabled() {
-            Some(LocalProxyTunnel::start(
+        let wg_tunnel = if profile.advanced.wireguard.is_active() {
+            Some(LocalWireGuardTunnel::start(
                 rt_handle,
-                profile.advanced.proxy.clone(),
-                creds.proxy_password.clone(),
+                profile.advanced.wireguard.clone(),
+                creds.wireguard_secrets.clone(),
                 target_host.clone(),
                 target_port,
                 timeout,
@@ -685,8 +685,8 @@ impl ActiveSession {
         } else {
             None
         };
-        let connect_override = proxy_tunnel.as_ref().map(LocalProxyTunnel::local_addr);
-        let proxy_error_slot = proxy_tunnel.as_ref().map(LocalProxyTunnel::error_slot);
+        let connect_override = wg_tunnel.as_ref().map(LocalWireGuardTunnel::local_addr);
+        let wg_error_slot = wg_tunnel.as_ref().map(LocalWireGuardTunnel::error_slot);
 
         let config = build_ironrdp_config_with_connect_override(
             &profile,
@@ -706,11 +706,10 @@ impl ActiveSession {
         )));
         {
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if profile.advanced.proxy.is_enabled() {
+            if profile.advanced.wireguard.is_active() {
                 st.push_log(format!(
-                    "Connecting to {target_host}:{target_port} via {} proxy {} ({}x{}, {} bpp, NLA={})",
-                    profile.advanced.proxy.kind.short_label(),
-                    profile.advanced.proxy.display_endpoint(),
+                    "Connecting to {target_host}:{target_port} via WireGuard {} ({}x{}, {} bpp, NLA={})",
+                    profile.advanced.wireguard.display_summary(),
                     width,
                     height,
                     profile.display.color_depth.bits(),
@@ -919,11 +918,11 @@ impl ActiveSession {
                         st.push_log(format!("Logon notice: {info:?}"));
                     }
                     RdpOutputEvent::ConnectionFailure(err) => {
-                        let proxy_err = proxy_error_slot
+                        let wg_err = wg_error_slot
                             .as_ref()
                             .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()));
-                        let msg = match proxy_err {
-                            Some(pe) => format!("Proxy error: {pe}"),
+                        let msg = match wg_err {
+                            Some(we) => format!("WireGuard error: {we}"),
                             None => err.report().to_string(),
                         };
                         error!(%msg, "RDP connection failure");
@@ -940,11 +939,11 @@ impl ActiveSession {
                                 st.push_log(format!("Session ended: {msg}"));
                             }
                             Err(err) => {
-                                let proxy_err = proxy_error_slot
+                                let wg_err = wg_error_slot
                                     .as_ref()
                                     .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()));
-                                let msg = match proxy_err {
-                                    Some(pe) => format!("Proxy error: {pe}"),
+                                let msg = match wg_err {
+                                    Some(we) => format!("WireGuard error: {we}"),
                                     None => err.report().to_string(),
                                 };
                                 if !matches!(st.state, SessionState::Failed(_)) {
@@ -1019,7 +1018,7 @@ impl ActiveSession {
             texture: None,
             last_pointer_gen: 0,
             cached_cursor_state: CachedCursorState::Default,
-            _proxy_tunnel: proxy_tunnel,
+            _wg_tunnel: wg_tunnel,
             #[cfg(windows)]
             _win_clipboard: win_clipboard,
             #[cfg(windows)]

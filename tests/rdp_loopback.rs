@@ -1,23 +1,31 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use boringtun::noise::{Tunn, TunnResult};
+use boringtun::x25519::{PublicKey, StaticSecret};
 use ironrdp::input::MouseButton;
 use ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent,
     PixelFormat, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler,
     ServerResult, TlsIdentityCtx,
 };
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustop::certs::{TrustedCertStore, sha256_fingerprint};
 use rustop::keymap::combo_win_key;
-use rustop::profile::{ConnectionProfile, ProxyKind, ProxySettings, ServerAuthLevel};
+use rustop::profile::{ConnectionProfile, ServerAuthLevel};
 use rustop::session::{ActiveSession, CertTrustDecision, SessionCredentials, SessionState};
+use rustop::wireguard::{WireGuardSecrets, parse_wireguard_conf, probe_wireguard_tunnel};
+use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp::{self, State as TcpState};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpStream, UdpSocket};
 
 #[derive(Default)]
 struct CapturedInputs {
@@ -208,7 +216,7 @@ fn loopback_rdp_full_tls_prompt_render_input_screenshot_and_disconnect() {
         SessionCredentials {
             rdp_password: String::new(),
             gateway_password: String::new(),
-            proxy_password: String::new(),
+            wireguard_secrets: WireGuardSecrets::default(),
         },
         rt.handle(),
         Arc::clone(&trusted_certs),
@@ -412,253 +420,236 @@ fn loopback_rdp_strict_rejects_untrusted_and_pinned_auto_trusts() {
     let _ = shutdown_tx.send(());
 }
 
-// ── End-to-End RDP over SOCKS5 / SOCKS4a / HTTP / HTTPS Proxy Tests ──────────
+// ── End-to-End RDP over Pure-Rust Userspace WireGuard Tunnel Tests ───────────
 
-fn spawn_test_socks5_proxy(
-    rt: &tokio::runtime::Handle,
-    expected_user: &'static str,
-    expected_pass: &'static str,
-) -> SocketAddr {
-    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    std_listener.set_nonblocking(true).unwrap();
-    let addr = std_listener.local_addr().unwrap();
-    let _enter = rt.enter();
-    let listener = TcpListener::from_std(std_listener).unwrap();
-    rt.spawn(async move {
-        while let Ok((mut client, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut hdr = [0u8; 2];
-                if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
-                    return;
-                }
-                let mut methods = vec![0u8; usize::from(hdr[1])];
-                if client.read_exact(&mut methods).await.is_err() {
-                    return;
-                }
-                if !methods.contains(&0x02) {
-                    let _ = client.write_all(&[0x05, 0xFF]).await;
-                    return;
-                }
-                let _ = client.write_all(&[0x05, 0x02]).await;
-
-                // RFC 1929 Username/Password subnegotiation
-                let mut ah = [0u8; 2];
-                if client.read_exact(&mut ah).await.is_err() {
-                    return;
-                }
-                let mut u = vec![0u8; usize::from(ah[1])];
-                if client.read_exact(&mut u).await.is_err() {
-                    return;
-                }
-                let mut plen = [0u8; 1];
-                if client.read_exact(&mut plen).await.is_err() {
-                    return;
-                }
-                let mut p = vec![0u8; usize::from(plen[0])];
-                if client.read_exact(&mut p).await.is_err() {
-                    return;
-                }
-                if u != expected_user.as_bytes() || p != expected_pass.as_bytes() {
-                    let _ = client.write_all(&[0x01, 0x01]).await;
-                    return;
-                }
-                let _ = client.write_all(&[0x01, 0x00]).await;
-
-                // CONNECT request
-                let mut req = [0u8; 4];
-                if client.read_exact(&mut req).await.is_err() || req[1] != 0x01 {
-                    return;
-                }
-                let target = match req[3] {
-                    0x01 => {
-                        let mut ip = [0u8; 4];
-                        let _ = client.read_exact(&mut ip).await;
-                        let mut port = [0u8; 2];
-                        let _ = client.read_exact(&mut port).await;
-                        format!("{}:{}", Ipv4Addr::from(ip), u16::from_be_bytes(port))
-                    }
-                    0x03 => {
-                        let mut dlen = [0u8; 1];
-                        let _ = client.read_exact(&mut dlen).await;
-                        let mut dom = vec![0u8; usize::from(dlen[0])];
-                        let _ = client.read_exact(&mut dom).await;
-                        let mut port = [0u8; 2];
-                        let _ = client.read_exact(&mut port).await;
-                        format!(
-                            "{}:{}",
-                            String::from_utf8_lossy(&dom),
-                            u16::from_be_bytes(port)
-                        )
-                    }
-                    _ => return,
-                };
-                match TcpStream::connect(&target).await {
-                    Ok(mut upstream) => {
-                        let _ = client
-                            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
-                            .await;
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                    }
-                    Err(_) => {
-                        let _ = client
-                            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                            .await;
-                    }
-                }
-            });
-        }
-    });
-    addr
+struct TestVirtualIpDevice {
+    rx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Vec<u8>>,
 }
 
-fn spawn_test_socks4a_proxy(rt: &tokio::runtime::Handle) -> SocketAddr {
-    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    std_listener.set_nonblocking(true).unwrap();
-    let addr = std_listener.local_addr().unwrap();
-    let _enter = rt.enter();
-    let listener = TcpListener::from_std(std_listener).unwrap();
-    rt.spawn(async move {
-        while let Ok((mut client, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut hdr = [0u8; 8];
-                if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x04 || hdr[1] != 0x01 {
-                    return;
-                }
-                let port = u16::from_be_bytes([hdr[2], hdr[3]]);
-                let ip = [hdr[4], hdr[5], hdr[6], hdr[7]];
-                // Read null-terminated userid
-                let mut b = [0u8; 1];
-                while client.read_exact(&mut b).await.is_ok() && b[0] != 0 {}
-                let target = if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] != 0 {
-                    // SOCKS4a domain
-                    let mut dom = Vec::new();
-                    while client.read_exact(&mut b).await.is_ok() && b[0] != 0 {
-                        dom.push(b[0]);
-                    }
-                    format!("{}:{port}", String::from_utf8_lossy(&dom))
-                } else {
-                    format!("{}:{port}", Ipv4Addr::from(ip))
-                };
-                match TcpStream::connect(&target).await {
-                    Ok(mut upstream) => {
-                        let _ = client.write_all(&[0x00, 0x5A, 0, 0, 0, 0, 0, 0]).await;
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                    }
-                    Err(_) => {
-                        let _ = client.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]).await;
-                    }
-                }
-            });
-        }
-    });
-    addr
-}
-
-async fn handle_http_connect_stream<S>(mut client: S, expected_basic_auth: Option<String>)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let mut hdr = Vec::new();
-    let mut b = [0u8; 1];
-    while client.read(&mut b).await.unwrap_or(0) == 1 {
-        hdr.push(b[0]);
-        if hdr.ends_with(b"\r\n\r\n") {
-            break;
-        }
+struct TestRxToken(Vec<u8>);
+impl RxToken for TestRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
     }
-    let text = String::from_utf8_lossy(&hdr);
-    let first = text.lines().next().unwrap_or("");
-    let target = first.split_whitespace().nth(1).unwrap_or("").to_owned();
-    if let Some(expected) = expected_basic_auth {
-        let ok = text.lines().any(|l| {
-            l.to_ascii_lowercase().starts_with("proxy-authorization:") && l.contains(&expected)
+}
+
+struct TestTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+impl TxToken for TestTxToken<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let res = f(&mut buf);
+        self.0.push_back(buf);
+        res
+    }
+}
+
+impl Device for TestVirtualIpDevice {
+    type RxToken<'a>
+        = TestRxToken
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = TestTxToken<'a>
+    where
+        Self: 'a;
+
+    fn receive(&mut self, _ts: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let pkt = self.rx.pop_front()?;
+        Some((TestRxToken(pkt), TestTxToken(&mut self.tx)))
+    }
+
+    fn transmit(&mut self, _ts: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(TestTxToken(&mut self.tx))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = 1280;
+        caps.checksum = ChecksumCapabilities::default();
+        caps
+    }
+}
+
+/// Spawns a real in-process WireGuard peer server (`boringtun` + `smoltcp`) listening on a
+/// loopback UDP port, exposing tunnel IP `10.99.0.1:<rdp_port>` inside WireGuard and forwarding
+/// accepted TCP streams straight to the real local TLS `ironrdp-server`.
+fn spawn_test_wireguard_peer(
+    rt: &tokio::runtime::Handle,
+    server_priv: [u8; 32],
+    client_pub: [u8; 32],
+    psk: [u8; 32],
+    tunnel_listen_port: u16,
+    upstream_rdp_addr: SocketAddr,
+) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
+    let std_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    std_udp.set_nonblocking(true).unwrap();
+    let udp_addr = std_udp.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let _enter = rt.enter();
+    let udp = UdpSocket::from_std(std_udp).unwrap();
+
+    rt.spawn(async move {
+        let mut tunn = Tunn::new(
+            StaticSecret::from(server_priv),
+            PublicKey::from(client_pub),
+            Some(psk),
+            None,
+            100,
+            None,
+        );
+        let mut device = TestVirtualIpDevice {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let start = Instant::now();
+        let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
+        iface_cfg.random_seed = 0x1337_CAFE;
+        let mut iface = Interface::new(iface_cfg, &mut device, SmolInstant::from_millis(0));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(
+                Ipv4Address::new(10, 99, 0, 1),
+                24,
+            )));
         });
-        if !ok {
-            let _ = client
-                .write_all(
-                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
-                )
-                .await;
-            return;
-        }
-    }
-    match TcpStream::connect(&target).await {
-        Ok(mut upstream) => {
-            let _ = client
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await;
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-        }
-        Err(_) => {
-            let _ = client
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await;
-        }
-    }
-}
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1));
 
-fn spawn_test_http_proxy(
-    rt: &tokio::runtime::Handle,
-    auth: Option<(&'static str, &'static str)>,
-    use_tls: bool,
-) -> SocketAddr {
-    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    std_listener.set_nonblocking(true).unwrap();
-    let addr = std_listener.local_addr().unwrap();
-    let expected_basic = auth.map(|(u, p)| {
-        format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}").as_bytes())
-        )
-    });
-    let tls_acceptor = if use_tls {
-        let ck = rcgen::generate_simple_self_signed(vec![
-            "127.0.0.1".to_owned(),
-            "localhost".to_owned(),
-        ])
-        .unwrap();
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![ck.cert.der().clone()],
-                PrivateKeyDer::from(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der())),
-            )
-            .unwrap();
-        Some(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
-    } else {
-        None
-    };
+        let mut sockets = SocketSet::new(vec![]);
+        let mut srv_sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 256 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 256 * 1024]),
+        );
+        srv_sock.set_nagle_enabled(false);
+        srv_sock.listen(tunnel_listen_port).unwrap();
+        let srv_handle = sockets.add(srv_sock);
 
-    let _enter = rt.enter();
-    let listener = TcpListener::from_std(std_listener).unwrap();
-    rt.spawn(async move {
-        while let Ok((client, _)) = listener.accept().await {
-            let expected = expected_basic.clone();
-            let acceptor = tls_acceptor.clone();
-            tokio::spawn(async move {
-                if let Some(acc) = acceptor {
-                    if let Ok(tls_stream) = acc.accept(client).await {
-                        handle_http_connect_stream(tls_stream, expected).await;
+        let mut client_udp_peer: Option<SocketAddr> = None;
+        let mut upstream: Option<TcpStream> = None;
+        let mut udp_in = vec![0u8; 65_536];
+        let mut wg_out = vec![0u8; 4096];
+        let mut tcp_chunk = vec![0u8; 32 * 1024];
+        let mut up_in = vec![0u8; 32 * 1024];
+
+        loop {
+            let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+            iface.poll(now, &mut device, &mut sockets);
+            if let Some(peer) = client_udp_peer {
+                while let Some(ip_pkt) = device.tx.pop_front() {
+                    if let TunnResult::WriteToNetwork(enc) = tunn.encapsulate(&ip_pkt, &mut wg_out)
+                    {
+                        let _ = udp.send_to(enc, peer).await;
                     }
-                } else {
-                    handle_http_connect_stream(client, expected).await;
                 }
-            });
+            }
+
+            let state = sockets.get::<tcp::Socket>(srv_handle).state();
+            if state == TcpState::Established && upstream.is_none() {
+                if let Ok(s) = TcpStream::connect(upstream_rdp_addr).await {
+                    let _ = s.set_nodelay(true);
+                    upstream = Some(s);
+                }
+            } else if matches!(
+                state,
+                TcpState::Closed
+                    | TcpState::CloseWait
+                    | TcpState::Closing
+                    | TcpState::LastAck
+                    | TcpState::TimeWait
+            ) {
+                upstream = None;
+                let s = sockets.get_mut::<tcp::Socket>(srv_handle);
+                s.abort();
+                let _ = s.listen(tunnel_listen_port);
+            }
+
+            // Forward client RDP bytes (from WireGuard tunnel) -> local ironrdp-server
+            let mut from_wg = 0usize;
+            {
+                let s = sockets.get_mut::<tcp::Socket>(srv_handle);
+                if s.can_recv()
+                    && let Ok(n) = s.recv_slice(&mut tcp_chunk)
+                {
+                    from_wg = n;
+                }
+            }
+            if from_wg > 0
+                && let Some(ref mut up) = upstream
+            {
+                let _ = up.write_all(&tcp_chunk[..from_wg]).await;
+                continue;
+            }
+
+            let can_send_to_wg = sockets.get::<tcp::Socket>(srv_handle).can_send();
+            let has_up = upstream.is_some();
+
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                recv = udp.recv_from(&mut udp_in) => {
+                    if let Ok((n, from)) = recv {
+                        client_udp_peer = Some(from);
+                        let mut dec = vec![0u8; 4096];
+                        match tunn.decapsulate(Some(from.ip()), &udp_in[..n], &mut dec) {
+                            TunnResult::WriteToNetwork(resp) => {
+                                let _ = udp.send_to(resp, from).await;
+                                loop {
+                                    let mut drain = vec![0u8; 4096];
+                                    match tunn.decapsulate(None, &[], &mut drain) {
+                                        TunnResult::WriteToNetwork(p) => {
+                                            let _ = udp.send_to(p, from).await;
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                            TunnResult::WriteToTunnelV4(ip, _)
+                            | TunnResult::WriteToTunnelV6(ip, _) => {
+                                device.rx.push_back(ip.to_vec());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                up_read = async {
+                    if let Some(ref mut up) = upstream {
+                        up.read(&mut up_in).await
+                    } else {
+                        std::future::pending().await
+                    }
+                }, if has_up && can_send_to_wg => {
+                    match up_read {
+                        Ok(0) | Err(_) => {
+                            upstream = None;
+                            sockets.get_mut::<tcp::Socket>(srv_handle).close();
+                        }
+                        Ok(n) => {
+                            let _ = sockets.get_mut::<tcp::Socket>(srv_handle).send_slice(&up_in[..n]);
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
         }
     });
-    addr
+
+    (udp_addr, stop_tx)
 }
 
 fn wait_for_connected_with_pixels(session: &ActiveSession, expected_rgb: [u8; 3]) {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         let st = session.shared.lock().unwrap();
         if let SessionState::Failed(ref err) = st.state {
-            panic!("proxied RDP session failed unexpectedly: {err}");
+            panic!("WireGuard RDP session failed unexpectedly: {err}");
         }
         if st.state == SessionState::Connected && st.frame_generation > 0 && st.rgba.len() >= 4 {
             let idx = ((240 * usize::from(st.width)) + 320) * 4;
@@ -673,185 +664,156 @@ fn wait_for_connected_with_pixels(session: &ActiveSession, expected_rgb: [u8; 3]
         drop(st);
         std::thread::sleep(Duration::from_millis(35));
     }
-    panic!("proxied RDP session did not reach Connected state with expected pixels in time");
+    panic!("WireGuard RDP session did not reach Connected state with expected pixels in time");
 }
 
 #[test]
-fn loopback_rdp_over_socks5_socks4a_http_and_https_proxies() {
+fn loopback_rdp_over_userspace_wireguard_tunnel() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
 
-    let test_rgb = [52u8, 199, 89]; // Crisp green to confirm live proxied pixels
-    let (rdp_addr, expected_fp, _captured, shutdown_tx) =
+    let test_rgb = [52u8, 199, 89];
+    let (rdp_addr, expected_fp, _captured, rdp_shutdown) =
         start_loopback_rdp_server(640, 480, test_rgb);
 
-    // 1. Authenticated SOCKS5 proxy + verify TOFU cert prompt shows REAL target endpoint (not loopback tunnel!)
-    let s5_addr = spawn_test_socks5_proxy(rt.handle(), "proxyuser", "proxypass");
-    let mut s5_profile = make_loopback_profile(rdp_addr, ServerAuthLevel::WarnMe);
-    s5_profile.advanced.proxy = ProxySettings {
-        kind: ProxyKind::Socks5,
-        host: "127.0.0.1".into(),
-        port: s5_addr.port(),
-        username: "proxyuser".into(),
-        accept_invalid_cert: false,
-    };
+    // Real X25519 keypairs + PresharedKey for client & peer
+    let client_priv = [0x11u8; 32];
+    let client_pub = *PublicKey::from(&StaticSecret::from(client_priv)).as_bytes();
+    let server_priv = [0x22u8; 32];
+    let server_pub = *PublicKey::from(&StaticSecret::from(server_priv)).as_bytes();
+    let psk = [0x33u8; 32];
+
+    let (wg_udp_addr, wg_shutdown) = spawn_test_wireguard_peer(
+        rt.handle(),
+        server_priv,
+        client_pub,
+        psk,
+        rdp_addr.port(),
+        rdp_addr,
+    );
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let wg_conf_text = format!(
+        "[Interface]\n\
+         PrivateKey = {}\n\
+         Address = 10.99.0.2/24\n\
+         MTU = 1280\n\
+         \n\
+         [Peer]\n\
+         PublicKey = {}\n\
+         PresharedKey = {}\n\
+         AllowedIPs = 0.0.0.0/0\n\
+         Endpoint = {}\n\
+         PersistentKeepalive = 15\n",
+        b64.encode(client_priv),
+        b64.encode(server_pub),
+        b64.encode(psk),
+        wg_udp_addr
+    );
+    let parsed_wg = parse_wireguard_conf(&wg_conf_text, Some("test-vpn.conf".into()))
+        .expect("parse test WireGuard .conf");
+
+    // 1. Verify probe_wireguard_tunnel succeeds (real Noise IK handshake + real TCP inside WireGuard!)
+    let (hs_rtt, tcp_rtt) = rt
+        .block_on(probe_wireguard_tunnel(
+            &parsed_wg.settings,
+            &parsed_wg.secrets,
+            "10.99.0.1",
+            rdp_addr.port(),
+            Duration::from_secs(6),
+        ))
+        .expect("WireGuard probe should succeed");
+    assert!(hs_rtt < Duration::from_secs(5));
+    assert!(tcp_rtt.is_some());
+
+    // 2. Full live TLS RDP session over WireGuard targeting tunnel-only IP `10.99.0.1:<rdp_port>`
+    //    (cannot be reached without WireGuard!)
+    let mut wg_profile = make_loopback_profile(rdp_addr, ServerAuthLevel::WarnMe);
+    let tunnel_target_endpoint = format!("10.99.0.1:{}", rdp_addr.port());
+    wg_profile.general.computer = tunnel_target_endpoint.clone();
+    wg_profile.advanced.wireguard = parsed_wg.settings.clone();
+
     let trusted = Arc::new(Mutex::new(TrustedCertStore::default()));
     let (cert_tx, cert_rx) = std::sync::mpsc::channel();
-    let mut s5_session = ActiveSession::start(
-        s5_profile,
+    let mut wg_session = ActiveSession::start(
+        wg_profile,
         SessionCredentials {
             rdp_password: String::new(),
             gateway_password: String::new(),
-            proxy_password: "proxypass".into(),
+            wireguard_secrets: parsed_wg.secrets.clone(),
         },
         rt.handle(),
         Arc::clone(&trusted),
         cert_tx,
         Arc::new(|| {}),
     )
-    .expect("start SOCKS5 proxied session");
+    .expect("start WireGuard RDP session");
 
-    let prompt = cert_rx
-        .recv_timeout(Duration::from_secs(8))
-        .expect("SOCKS5 proxied RDP should still verify server certificate");
+    let prompt = match cert_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(p) => p,
+        Err(e) => {
+            let st = wg_session.shared.lock().unwrap();
+            panic!(
+                "WireGuard RDP session should trigger real TLS certificate prompt: {e:?} (session_state={:?}, logs={:?})",
+                st.state, st.logs
+            );
+        }
+    };
     assert_eq!(
-        prompt.info.endpoint,
-        rdp_addr.to_string(),
-        "TOFU certificate endpoint must be the REAL remote target, never the local proxy tunnel"
+        prompt.info.endpoint, tunnel_target_endpoint,
+        "TOFU certificate endpoint must be the real tunnel target 10.99.0.1:<port>, not 127.0.0.1"
     );
     assert_eq!(prompt.info.fingerprint_sha256, expected_fp);
     prompt
         .responder
         .send(CertTrustDecision::TrustAlways)
         .unwrap();
-    wait_for_connected_with_pixels(&s5_session, test_rgb);
-    s5_session.disconnect();
 
-    // 2. SOCKS4a proxy (reusing the pinned TOFU cert from step 1 — zero cert prompt!)
-    let s4_addr = spawn_test_socks4a_proxy(rt.handle());
-    let mut s4_profile = make_loopback_profile(rdp_addr, ServerAuthLevel::WarnMe);
-    s4_profile.general.computer = format!("localhost:{}", rdp_addr.port());
-    s4_profile.advanced.proxy = ProxySettings {
-        kind: ProxyKind::Socks4,
-        host: "127.0.0.1".into(),
-        port: s4_addr.port(),
-        username: "rustop".into(),
-        accept_invalid_cert: false,
-    };
-    let mut s4_trusted = TrustedCertStore::default();
-    let mut s4_info = prompt.info.clone();
-    s4_info.endpoint = format!("localhost:{}", rdp_addr.port());
-    s4_trusted.trust(&s4_info);
-    let (cert_tx4, _cert_rx4) = std::sync::mpsc::channel();
-    let mut s4_session = ActiveSession::start(
-        s4_profile,
-        SessionCredentials::default(),
-        rt.handle(),
-        Arc::new(Mutex::new(s4_trusted)),
-        cert_tx4,
-        Arc::new(|| {}),
-    )
-    .expect("start SOCKS4a proxied session");
-    wait_for_connected_with_pixels(&s4_session, test_rgb);
-    s4_session.disconnect();
+    wait_for_connected_with_pixels(&wg_session, test_rgb);
+    wg_session.disconnect();
 
-    // 3. Authenticated HTTP CONNECT proxy
-    let http_addr = spawn_test_http_proxy(rt.handle(), Some(("httpu", "httpp")), false);
-    let mut http_profile = make_loopback_profile(rdp_addr, ServerAuthLevel::WarnMe);
-    http_profile.advanced.proxy = ProxySettings {
-        kind: ProxyKind::Http,
-        host: "127.0.0.1".into(),
-        port: http_addr.port(),
-        username: "httpu".into(),
-        accept_invalid_cert: false,
-    };
-    let (cert_tx_h, _cert_rx_h) = std::sync::mpsc::channel();
-    let mut http_session = ActiveSession::start(
-        http_profile,
-        SessionCredentials {
-            rdp_password: String::new(),
-            gateway_password: String::new(),
-            proxy_password: "httpp".into(),
-        },
-        rt.handle(),
-        Arc::clone(&trusted),
-        cert_tx_h,
-        Arc::new(|| {}),
-    )
-    .expect("start HTTP CONNECT proxied session");
-    wait_for_connected_with_pixels(&http_session, test_rgb);
-    http_session.disconnect();
-
-    // 4. Authenticated HTTPS (TLS) CONNECT proxy with self-signed proxy certificate
-    let https_addr = spawn_test_http_proxy(rt.handle(), Some(("tlsu", "tlsp")), true);
-    let mut https_profile = make_loopback_profile(rdp_addr, ServerAuthLevel::WarnMe);
-    https_profile.advanced.proxy = ProxySettings {
-        kind: ProxyKind::Https,
-        host: "127.0.0.1".into(),
-        port: https_addr.port(),
-        username: "tlsu".into(),
-        accept_invalid_cert: true,
-    };
-    let (cert_tx_s, _cert_rx_s) = std::sync::mpsc::channel();
-    let mut https_session = ActiveSession::start(
-        https_profile,
-        SessionCredentials {
-            rdp_password: String::new(),
-            gateway_password: String::new(),
-            proxy_password: "tlsp".into(),
-        },
-        rt.handle(),
-        Arc::clone(&trusted),
-        cert_tx_s,
-        Arc::new(|| {}),
-    )
-    .expect("start HTTPS CONNECT proxied session");
-    wait_for_connected_with_pixels(&https_session, test_rgb);
-    https_session.disconnect();
-
-    // 5. Negative test: wrong SOCKS5 password surfaces clear proxy error message to UI
+    // 3. Negative test: mismatched peer public key fails with friendly WireGuard handshake error
     let mut bad_profile = make_loopback_profile(rdp_addr, ServerAuthLevel::WarnMe);
-    bad_profile.advanced.proxy = ProxySettings {
-        kind: ProxyKind::Socks5,
-        host: "127.0.0.1".into(),
-        port: s5_addr.port(),
-        username: "proxyuser".into(),
-        accept_invalid_cert: false,
-    };
+    bad_profile.general.computer = tunnel_target_endpoint;
+    bad_profile.advanced.connection_timeout_secs = 2;
+    bad_profile.advanced.wireguard = parsed_wg.settings;
+    bad_profile.advanced.wireguard.peer_public_key = b64.encode([0x99u8; 32]);
+
     let (cert_tx_bad, _cert_rx_bad) = std::sync::mpsc::channel();
     let mut bad_session = ActiveSession::start(
         bad_profile,
         SessionCredentials {
             rdp_password: String::new(),
             gateway_password: String::new(),
-            proxy_password: "WRONG_PASSWORD".into(),
+            wireguard_secrets: parsed_wg.secrets,
         },
         rt.handle(),
         Arc::clone(&trusted),
         cert_tx_bad,
         Arc::new(|| {}),
     )
-    .expect("start bad-auth proxied session");
+    .expect("start bad-key WireGuard session");
 
-    let fail_deadline = Instant::now() + Duration::from_secs(8);
-    let mut surfaced_proxy_error = None;
+    let fail_deadline = Instant::now() + Duration::from_secs(10);
+    let mut err_out = None;
     while Instant::now() < fail_deadline {
         let st = bad_session.shared.lock().unwrap();
         if let SessionState::Failed(ref msg) = st.state {
-            surfaced_proxy_error = Some(msg.clone());
+            err_out = Some(msg.clone());
             break;
         }
         drop(st);
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(40));
     }
-    let err_msg = surfaced_proxy_error.expect("wrong proxy password must fail session");
+    let err_msg = err_out.expect("wrong WireGuard peer key must fail with timeout error");
     assert!(
-        err_msg.contains("SOCKS5 proxy authentication failed"),
-        "expected friendly SOCKS5 auth error, got: {err_msg}"
+        err_msg.contains("WireGuard"),
+        "expected friendly WireGuard error message, got: {err_msg}"
     );
     bad_session.disconnect();
 
-    let _ = shutdown_tx.send(());
+    let _ = wg_shutdown.send(());
+    let _ = rdp_shutdown.send(());
 }

@@ -3,7 +3,7 @@
 ; Start Menu & Desktop shortcuts, optional .rdp file association, PATH integration, and clean Uninstaller.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.7"
+  #define AppVersion "0.1.8"
 #endif
 
 #define AppName "Rustop"

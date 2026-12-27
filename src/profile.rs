@@ -707,181 +707,74 @@ impl Default for GatewaySettings {
 }
 
 /// Supported outbound proxy protocols for tunneling RDP connections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum ProxyKind {
-    /// Direct TCP connection (no proxy).
-    #[default]
-    None,
-    /// SOCKS5 proxy (RFC 1928 / RFC 1929 auth + remote DNS resolution).
-    Socks5,
-    /// SOCKS4 / SOCKS4a proxy (supports IPv4 & remote DNS hostnames).
-    Socks4,
-    /// HTTP CONNECT tunnel proxy (RFC 9110 + Basic Proxy-Authorization).
-    Http,
-    /// HTTPS CONNECT tunnel proxy (TLS-encrypted connection to proxy + HTTP CONNECT).
-    Https,
-}
-
-impl ProxyKind {
-    pub const ALL: &'static [Self] = &[
-        Self::None,
-        Self::Socks5,
-        Self::Socks4,
-        Self::Http,
-        Self::Https,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "None (Direct)",
-            Self::Socks5 => "SOCKS5",
-            Self::Socks4 => "SOCKS4 / 4a",
-            Self::Http => "HTTP (CONNECT)",
-            Self::Https => "HTTPS (TLS CONNECT)",
-        }
-    }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::None => "Direct",
-            Self::Socks5 => "SOCKS5",
-            Self::Socks4 => "SOCKS4",
-            Self::Http => "HTTP",
-            Self::Https => "HTTPS",
-        }
-    }
-
-    pub fn default_port(self) -> u16 {
-        match self {
-            Self::None => 0,
-            Self::Socks5 | Self::Socks4 => 1080,
-            Self::Http => 8080,
-            Self::Https => 443,
-        }
-    }
-}
-
-/// Outbound proxy settings for an RDP connection profile.
-/// Proxy passwords are NEVER written to disk — they live exclusively in the OS Keyring.
+/// Userspace WireGuard tunnel metadata persisted on a connection profile.
+/// Secret keys (`PrivateKey` and `PresharedKey`) are NEVER written to disk — they are stored
+/// exclusively in the native OS Keyring (`wg_priv:<id>`, `wg_psk:<id>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ProxySettings {
-    pub kind: ProxyKind,
-    /// Proxy server hostname or IP (optionally containing `:port`).
-    pub host: String,
-    /// Proxy port (defaults to 1080 for SOCKS, 8080 for HTTP, 443 for HTTPS).
-    pub port: u16,
-    /// Optional proxy username (SOCKS5 / HTTP / HTTPS) or UserID (SOCKS4).
-    pub username: String,
-    /// For HTTPS proxies only: allow self-signed / untrusted proxy TLS certificates.
-    pub accept_invalid_cert: bool,
+pub struct WireGuardSettings {
+    /// Whether this connection routes through the configured WireGuard tunnel.
+    pub enabled: bool,
+    /// Original `.conf` filename or friendly label (e.g. `mullvad-us.conf`).
+    pub config_name: String,
+    /// Local interface CIDR address(es) from `[Interface] Address`.
+    pub addresses: Vec<String>,
+    /// In-tunnel DNS server IP(s) from `[Interface] DNS`.
+    pub dns: Vec<String>,
+    /// Tunnel MTU (defaults to 1280 for universal compatibility).
+    pub mtu: u16,
+    /// Base64 WireGuard peer public key from `[Peer] PublicKey`.
+    pub peer_public_key: String,
+    /// WireGuard peer UDP endpoint (`host:port` or `[ipv6]:port`).
+    pub endpoint: String,
+    /// AllowedIPs list from `[Peer] AllowedIPs`.
+    pub allowed_ips: Vec<String>,
+    /// Keepalive interval in seconds (`[Peer] PersistentKeepalive`, defaults to 25).
+    pub persistent_keepalive: u16,
+    /// Indicates whether the loaded config included a `[Peer] PresharedKey`.
+    pub has_preshared_key: bool,
 }
 
-impl Default for ProxySettings {
+impl Default for WireGuardSettings {
     fn default() -> Self {
         Self {
-            kind: ProxyKind::None,
-            host: String::new(),
-            port: 1080,
-            username: String::new(),
-            accept_invalid_cert: false,
+            enabled: false,
+            config_name: String::new(),
+            addresses: Vec::new(),
+            dns: Vec::new(),
+            mtu: 1280,
+            peer_public_key: String::new(),
+            endpoint: String::new(),
+            allowed_ips: Vec::new(),
+            persistent_keepalive: 25,
+            has_preshared_key: false,
         }
     }
 }
 
-impl ProxySettings {
-    /// Returns `true` when proxy tunneling is enabled and a proxy host is configured.
-    pub fn is_enabled(&self) -> bool {
-        self.kind != ProxyKind::None && !self.host.trim().is_empty()
+impl WireGuardSettings {
+    /// Returns `true` when a WireGuard `.conf` has been loaded into this profile.
+    pub fn is_configured(&self) -> bool {
+        !self.endpoint.trim().is_empty()
+            && !self.peer_public_key.trim().is_empty()
+            && !self.addresses.is_empty()
     }
 
-    /// If the user pasted a full proxy string directly into `host` (e.g.
-    /// `host:port:user:pass`, `user:pass@host:port`, or `socks5://user:pass@host:1080`),
-    /// splits it cleanly into `kind`, `host`, `port`, `username`, and returns any extracted password.
-    pub fn normalize_inline_host(&mut self) -> Option<String> {
-        let raw = self.host.trim().to_owned();
-        if raw.is_empty() {
-            return None;
-        }
-        // Only split when the host clearly contains a scheme, `@`, or provider `host:port:user:pass`
-        // (leave bare IPv6 addresses like `::1` untouched!).
-        let has_scheme = raw.contains("://");
-        let has_at = raw.contains('@');
-        let is_four_part = !raw.starts_with('[') && raw.parse::<std::net::Ipv6Addr>().is_err() && {
-            let parts: Vec<&str> = raw.splitn(4, ':').collect();
-            parts.len() == 4
-                && !parts[0].trim().is_empty()
-                && parts[1].trim().parse::<u16>().is_ok()
-        };
-
-        if !(has_scheme || has_at || is_four_part) {
-            return None;
-        }
-
-        let parsed = crate::proxy::parse_proxy_uri(&raw)?;
-        if let Some(k) = parsed.kind {
-            self.kind = k;
-        }
-        self.host = parsed.host;
-        if let Some(p) = parsed.port {
-            self.port = p;
-        }
-        if let Some(u) = parsed.username
-            && !u.is_empty()
-        {
-            self.username = u;
-        }
-        parsed.password
+    /// Returns `true` when WireGuard tunneling is enabled AND configured.
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.is_configured()
     }
 
-    /// Resolves `(host, port)` cleanly for IPv4, bracketed IPv6, hostnames, and inline proxy URIs.
-    pub fn resolved_host_port(&self) -> (String, u16) {
-        let raw = self.host.trim();
-        let fallback_port = if self.port == 0 {
-            self.kind.default_port()
+    /// Concise display label shown in the compact launcher bar (never exposes keys).
+    pub fn display_summary(&self) -> String {
+        let ep = self.endpoint.trim();
+        let name = self.config_name.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("wireguard.conf") {
+            ep.to_owned()
+        } else if ep.is_empty() {
+            name.to_owned()
         } else {
-            self.port
-        };
-        if raw.is_empty() {
-            return (String::new(), fallback_port);
-        }
-        // Handle legacy/inline URIs like `host:port:user:pass`, `user:pass@host:port`, or `http://...`
-        let mut copy = self.clone();
-        if copy.normalize_inline_host().is_some() || copy.host != self.host {
-            let p = if copy.port == 0 {
-                fallback_port
-            } else {
-                copy.port
-            };
-            return (copy.host, p);
-        }
-        if let Some(rest) = raw.strip_prefix('[')
-            && let Some((host, after)) = rest.split_once(']')
-        {
-            if let Some(port_str) = after.strip_prefix(':')
-                && let Ok(p) = port_str.parse::<u16>()
-            {
-                return (host.to_owned(), p);
-            }
-            return (host.to_owned(), fallback_port);
-        }
-        if raw.matches(':').count() == 1
-            && let Some((host, port_str)) = raw.rsplit_once(':')
-            && let Ok(p) = port_str.parse::<u16>()
-        {
-            return (host.trim().to_owned(), p);
-        }
-        (raw.to_owned(), fallback_port)
-    }
-
-    pub fn display_endpoint(&self) -> String {
-        let (h, p) = self.resolved_host_port();
-        if h.is_empty() {
-            String::new()
-        } else if h.parse::<std::net::Ipv6Addr>().is_ok() {
-            format!("[{h}]:{p}")
-        } else {
-            format!("{h}:{p}")
+            format!("{name}  •  {ep}")
         }
     }
 }
@@ -900,7 +793,7 @@ pub struct AdvancedSettings {
     pub load_balance_info: String,
     pub vm_id: String,
     pub gateway: GatewaySettings,
-    pub proxy: ProxySettings,
+    pub wireguard: WireGuardSettings,
     pub connection_timeout_secs: u64,
 }
 
@@ -918,7 +811,7 @@ impl Default for AdvancedSettings {
             load_balance_info: String::new(),
             vm_id: String::new(),
             gateway: GatewaySettings::default(),
-            proxy: ProxySettings::default(),
+            wireguard: WireGuardSettings::default(),
             connection_timeout_secs: 30,
         }
     }
@@ -1354,38 +1247,6 @@ mod tests {
         assert!(store.recent_computers.is_empty());
         assert!(store.protect_from_capture);
         assert!(store.mask_addresses);
-    }
-
-    #[test]
-    fn proxy_settings_auto_normalizes_inline_credentials_and_hides_password_from_display() {
-        let mut px = ProxySettings {
-            kind: ProxyKind::Http,
-            host: "global.rotgb.example.live:10000:USER513630-zone-custom-session-12345:secret99"
-                .into(),
-            port: 8080,
-            username: String::new(),
-            accept_invalid_cert: false,
-        };
-        assert_eq!(px.display_endpoint(), "global.rotgb.example.live:10000");
-
-        let pw = px.normalize_inline_host();
-        assert_eq!(px.host, "global.rotgb.example.live");
-        assert_eq!(px.port, 10000);
-        assert_eq!(px.username, "USER513630-zone-custom-session-12345");
-        assert_eq!(pw.as_deref(), Some("secret99"));
-        assert_eq!(px.display_endpoint(), "global.rotgb.example.live:10000");
-
-        let mut px2 = ProxySettings {
-            kind: ProxyKind::Socks5,
-            host: "alice:pw%401@proxy.lab:1081".into(),
-            port: 1080,
-            username: String::new(),
-            accept_invalid_cert: false,
-        };
-        assert_eq!(px2.normalize_inline_host().as_deref(), Some("pw@1"));
-        assert_eq!(px2.host, "proxy.lab");
-        assert_eq!(px2.port, 1081);
-        assert_eq!(px2.username, "alice");
     }
 
     #[test]

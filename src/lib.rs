@@ -6,11 +6,11 @@ pub mod jumplist;
 pub mod keymap;
 pub mod privacy;
 pub mod profile;
-pub mod proxy;
 pub mod rdp_file;
 pub mod session;
 pub mod ui;
 pub mod win_hook;
+pub mod wireguard;
 pub mod wol;
 
 pub fn version() -> &'static str {
