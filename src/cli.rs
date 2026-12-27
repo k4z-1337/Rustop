@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use crate::profile::{ConnectionProfile, RemoteGuardSetting};
+use crate::profile::{ConnectionProfile, ProxyKind, RemoteGuardSetting};
+use crate::proxy::parse_proxy_uri;
 
 /// Rustop CLI supporting both classic Windows `mstsc.exe` switches (`/v:`, `/f`, `/w:`, `/h:`, `/admin`, `/multimon`, `/edit`, `/prompt`, `/public`, `/restrictedAdmin`, `/remoteGuard`) and standard cross-platform `--flags`.
 #[derive(Debug, Clone, Parser)]
@@ -84,6 +85,10 @@ pub struct CliArgs {
     #[arg(long = "no-nla")]
     pub no_nla: bool,
 
+    /// Connect through a proxy URI (`socks5://[user:pass@]host:port`, `socks4://...`, `http://...`, `https://...`).
+    #[arg(long = "proxy")]
+    pub proxy: Option<String>,
+
     /// Automatically start connecting immediately on launch.
     #[arg(long = "connect")]
     pub auto_connect: bool,
@@ -156,6 +161,28 @@ impl CliArgs {
         if self.no_nla {
             profile.advanced.enable_nla = false;
         }
+        if let Some(raw_proxy) = &self.proxy
+            && let Some(parsed) = parse_proxy_uri(raw_proxy)
+        {
+            profile.advanced.proxy.kind = parsed.kind.unwrap_or(ProxyKind::Socks5);
+            profile.advanced.proxy.host = parsed.host;
+            if let Some(p) = parsed.port {
+                profile.advanced.proxy.port = p;
+            } else {
+                profile.advanced.proxy.port = profile.advanced.proxy.kind.default_port();
+            }
+            if let Some(u) = parsed.username {
+                profile.advanced.proxy.username = u;
+            }
+        }
+    }
+
+    /// Extracts any inline password embedded in `--proxy scheme://user:pass@host:port`.
+    pub fn proxy_password(&self) -> Option<String> {
+        self.proxy
+            .as_deref()
+            .and_then(parse_proxy_uri)
+            .and_then(|p| p.password)
     }
 
     /// Returns whether Rustop should start connecting right away (matches `mstsc /v:...` and `mstsc file.rdp` unless `/edit` is given).
@@ -280,5 +307,22 @@ mod tests {
         assert_eq!(profile.display.width, 1600);
         assert_eq!(profile.display.height, 900);
         assert!(!profile.display.fullscreen);
+    }
+
+    #[test]
+    fn parses_proxy_uri_cli_override() {
+        let cli = CliArgs::parse_from_mstsc([
+            "rustop",
+            "/v:10.1.2.3:3389",
+            "--proxy",
+            "socks5://alice:s3cr%40t@127.0.0.1:1080",
+        ]);
+        let mut profile = ConnectionProfile::default();
+        cli.apply_to_profile(&mut profile);
+        assert_eq!(profile.advanced.proxy.kind, ProxyKind::Socks5);
+        assert_eq!(profile.advanced.proxy.host, "127.0.0.1");
+        assert_eq!(profile.advanced.proxy.port, 1080);
+        assert_eq!(profile.advanced.proxy.username, "alice");
+        assert_eq!(cli.proxy_password().as_deref(), Some("s3cr@t"));
     }
 }

@@ -17,6 +17,7 @@ use crate::keymap::{
 };
 use crate::privacy::{apply_capture_protection, mask_host, safe_window_title};
 use crate::profile::{ConnectionProfile, ProfileStore, ScalingMode, ThemePreference};
+use crate::proxy::probe_proxy_latency;
 use crate::rdp_file::{export_rdp_file, import_rdp_file};
 use crate::session::{
     ActiveSession, CertTrustDecision, CertTrustPrompt, SessionCredentials, SessionState,
@@ -42,6 +43,7 @@ struct PendingCredentialPrompt {
     domain: String,
     password: String,
     gateway_password: String,
+    proxy_password: String,
     show_password: bool,
     save_to_keyring: bool,
     needs_gateway_password: bool,
@@ -85,9 +87,11 @@ pub struct RustopApp {
     // Remembers windowed session size so exiting Full Screen restores cleanly instead of reverting to compact launcher size
     last_windowed_session_size: Vec2,
 
-    // Async TCP ping result channel
+    // Async TCP ping & Proxy probe result channels
     ping_tx: std::sync::mpsc::Sender<(bool, String)>,
     ping_rx: std::sync::mpsc::Receiver<(bool, String)>,
+    proxy_test_tx: std::sync::mpsc::Sender<(bool, String)>,
+    proxy_test_rx: std::sync::mpsc::Receiver<(bool, String)>,
 
     // One-shot startup auto-connect (for `rustop /v:...` or `rustop file.rdp`)
     startup_auto_connect: bool,
@@ -152,9 +156,13 @@ impl RustopApp {
         if !cli.public_mode {
             load_keyring_passwords_into_launcher(&mut launcher);
         }
+        if let Some(cli_proxy_pw) = cli.proxy_password() {
+            launcher.proxy_password_input = cli_proxy_pw;
+        }
 
         let (cert_prompt_tx, cert_prompt_rx) = std::sync::mpsc::channel();
         let (ping_tx, ping_rx) = std::sync::mpsc::channel();
+        let (proxy_test_tx, proxy_test_rx) = std::sync::mpsc::channel();
         let kbd_hook = SystemKeyboardHook::new(cc.egui_ctx.clone());
         let initial_protect = store.protect_from_capture;
 
@@ -183,6 +191,8 @@ impl RustopApp {
             last_windowed_session_size: Vec2::new(1280.0, 760.0),
             ping_tx,
             ping_rx,
+            proxy_test_tx,
+            proxy_test_rx,
             startup_auto_connect,
             kbd_hook,
         })
@@ -277,6 +287,9 @@ impl RustopApp {
         self.launcher.draft = ConnectionProfile::default();
         self.launcher.password_input.clear();
         self.launcher.gateway_password_input.clear();
+        self.launcher.proxy_password_input.clear();
+        self.launcher.proxy_password_loaded_from_keyring = false;
+        self.launcher.proxy_test_status = None;
         self.launcher.password_loaded_from_keyring = false;
         self.launcher.ping_status = None;
         self.launcher.status_banner = Some((
@@ -305,6 +318,8 @@ impl RustopApp {
             COMPACT_SIZE
         } else if self.launcher.show_options {
             EXPANDED_SIZE
+        } else if self.launcher.draft.advanced.proxy.is_enabled() {
+            [COMPACT_SIZE[0], COMPACT_SIZE[1] + 24.0]
         } else {
             COMPACT_SIZE
         }
@@ -316,6 +331,7 @@ impl RustopApp {
         profile: ConnectionProfile,
         rdp_password: String,
         gateway_password: String,
+        proxy_password: String,
         error_message: Option<String>,
     ) {
         let (host, _) = profile.general.resolved_host_port();
@@ -346,6 +362,7 @@ impl RustopApp {
                     rdp_password
                 },
                 gateway_password,
+                proxy_password,
                 show_password: false,
                 save_to_keyring: profile.general.save_credentials && !self.public_mode,
                 needs_gateway_password: needs_gw_pw,
@@ -363,6 +380,7 @@ impl RustopApp {
             SessionCredentials {
                 rdp_password,
                 gateway_password,
+                proxy_password,
             },
         );
     }
@@ -487,6 +505,7 @@ impl RustopApp {
                             profile,
                             String::new(),
                             self.launcher.gateway_password_input.clone(),
+                            self.launcher.proxy_password_input.clone(),
                             Some(friendly_auth_msg),
                         );
                     } else {
@@ -571,6 +590,12 @@ impl RustopApp {
                     &self.launcher.gateway_password_input,
                 );
             }
+            if !self.launcher.proxy_password_input.is_empty()
+                && CredentialStore::set_proxy_password(p.id, &self.launcher.proxy_password_input)
+                    .is_ok()
+            {
+                self.launcher.proxy_password_loaded_from_keyring = true;
+            }
         }
 
         match self.store.save_default() {
@@ -612,9 +637,17 @@ impl RustopApp {
                             self.launcher.password_input = saved_pw;
                             self.launcher.password_loaded_from_keyring = true;
                         }
+                        if self.launcher.proxy_password_input.is_empty()
+                            && let Some(saved_px_pw) =
+                                CredentialStore::get_proxy_password(existing.id)
+                        {
+                            self.launcher.proxy_password_input = saved_px_pw;
+                            self.launcher.proxy_password_loaded_from_keyring = true;
+                        }
                     }
                     let pw = self.launcher.password_input.clone();
                     let gw_pw = self.launcher.gateway_password_input.clone();
+                    let px_pw = self.launcher.proxy_password_input.clone();
                     if profile.general.save_credentials && !self.public_mode && !pw.is_empty() {
                         if let Err(err) = CredentialStore::set_rdp_password(profile.id, &pw) {
                             warn!(%err, "Failed to save RDP password to OS Keyring");
@@ -625,7 +658,14 @@ impl RustopApp {
                     if profile.general.save_credentials && !self.public_mode && !gw_pw.is_empty() {
                         let _ = CredentialStore::set_gateway_password(profile.id, &gw_pw);
                     }
-                    self.initiate_connect(ctx, profile, pw, gw_pw, None);
+                    if profile.general.save_credentials
+                        && !self.public_mode
+                        && !px_pw.is_empty()
+                        && CredentialStore::set_proxy_password(profile.id, &px_pw).is_ok()
+                    {
+                        self.launcher.proxy_password_loaded_from_keyring = true;
+                    }
+                    self.initiate_connect(ctx, profile, pw, gw_pw, px_pw, None);
                 }
                 LauncherAction::ComputerChanged => {
                     let typed_computer = self.launcher.draft.general.computer.clone();
@@ -654,6 +694,9 @@ impl RustopApp {
                         self.launcher.draft.general.domain.clear();
                         self.launcher.password_input.clear();
                         self.launcher.gateway_password_input.clear();
+                        self.launcher.proxy_password_input.clear();
+                        self.launcher.proxy_password_loaded_from_keyring = false;
+                        self.launcher.proxy_test_status = None;
                         self.launcher.password_loaded_from_keyring = false;
                         self.launcher.ping_status = None;
                     }
@@ -664,6 +707,9 @@ impl RustopApp {
                     self.launcher.draft = ConnectionProfile::default();
                     self.launcher.password_input.clear();
                     self.launcher.gateway_password_input.clear();
+                    self.launcher.proxy_password_input.clear();
+                    self.launcher.proxy_password_loaded_from_keyring = false;
+                    self.launcher.proxy_test_status = None;
                     self.launcher.password_loaded_from_keyring = false;
                     self.launcher.ping_status = None;
                     self.launcher.status_banner = None;
@@ -751,6 +797,31 @@ impl RustopApp {
                     if host.is_empty() {
                         self.launcher.ping_status =
                             Some((false, "Enter a computer first.".to_owned()));
+                    } else if self.launcher.draft.advanced.proxy.is_enabled() {
+                        self.launcher.ping_status = Some((true, "Pinging via proxy...".to_owned()));
+                        let tx = self.ping_tx.clone();
+                        let ctx_clone = ctx.clone();
+                        let proxy = self.launcher.draft.advanced.proxy.clone();
+                        let px_pw = self.launcher.proxy_password_input.clone();
+                        self.rt.spawn(async move {
+                            let res = match probe_proxy_latency(
+                                &proxy,
+                                &px_pw,
+                                &host,
+                                port,
+                                Duration::from_secs(8),
+                            )
+                            .await
+                            {
+                                Ok((rtt, _)) => (
+                                    true,
+                                    format!("OK via proxy ({:.1} ms)", rtt.as_secs_f64() * 1000.0),
+                                ),
+                                Err(err) => (false, format!("{err:#}")),
+                            };
+                            let _ = tx.send(res);
+                            ctx_clone.request_repaint();
+                        });
                     } else {
                         self.launcher.ping_status = Some((true, "Pinging...".to_owned()));
                         let tx = self.ping_tx.clone();
@@ -761,6 +832,46 @@ impl RustopApp {
                                     (true, format!("OK ({:.1} ms)", rtt.as_secs_f64() * 1000.0))
                                 }
                                 Err(err) => (false, format!("{err}")),
+                            };
+                            let _ = tx.send(res);
+                            ctx_clone.request_repaint();
+                        });
+                    }
+                }
+                LauncherAction::TestProxy => {
+                    let proxy = self.launcher.draft.advanced.proxy.clone();
+                    if !proxy.is_enabled() {
+                        self.launcher.proxy_test_status = Some((
+                            false,
+                            "Select a proxy type and enter a proxy server.".to_owned(),
+                        ));
+                    } else {
+                        let (target_host, target_port) =
+                            self.launcher.draft.general.resolved_host_port();
+                        let px_pw = self.launcher.proxy_password_input.clone();
+                        let tx = self.proxy_test_tx.clone();
+                        let ctx_clone = ctx.clone();
+                        self.launcher.proxy_test_status =
+                            Some((true, "Testing proxy...".to_owned()));
+                        self.rt.spawn(async move {
+                            let res = match probe_proxy_latency(
+                                &proxy,
+                                &px_pw,
+                                &target_host,
+                                target_port,
+                                Duration::from_secs(10),
+                            )
+                            .await
+                            {
+                                Ok((rtt, tunneled_to_target)) => {
+                                    let ms = rtt.as_secs_f64() * 1000.0;
+                                    if tunneled_to_target {
+                                        (true, format!("Proxy OK → target ({ms:.1} ms)"))
+                                    } else {
+                                        (true, format!("Proxy reachable ({ms:.1} ms)"))
+                                    }
+                                }
+                                Err(err) => (false, format!("{err:#}")),
                             };
                             let _ = tx.send(res);
                             ctx_clone.request_repaint();
@@ -789,9 +900,19 @@ impl RustopApp {
                     CredentialStore::delete_all_for_profile(id);
                     self.launcher.password_input.clear();
                     self.launcher.gateway_password_input.clear();
+                    self.launcher.proxy_password_input.clear();
+                    self.launcher.proxy_password_loaded_from_keyring = false;
                     self.launcher.password_loaded_from_keyring = false;
                     self.launcher.status_banner =
                         Some((true, "Removed saved credentials.".to_owned()));
+                }
+                LauncherAction::ClearSavedProxyPassword => {
+                    let id = self.launcher.draft.id;
+                    let _ = CredentialStore::delete_proxy_password(id);
+                    self.launcher.proxy_password_input.clear();
+                    self.launcher.proxy_password_loaded_from_keyring = false;
+                    self.launcher.proxy_test_status =
+                        Some((true, "Removed saved proxy password.".to_owned()));
                 }
                 LauncherAction::OpenHelp => {
                     self.show_help_modal = true;
@@ -1164,6 +1285,15 @@ impl RustopApp {
                             &cred_prompt.gateway_password,
                         );
                     }
+                    if !cred_prompt.proxy_password.is_empty()
+                        && CredentialStore::set_proxy_password(
+                            profile.id,
+                            &cred_prompt.proxy_password,
+                        )
+                        .is_ok()
+                    {
+                        self.launcher.proxy_password_loaded_from_keyring = true;
+                    }
                 } else {
                     CredentialStore::delete_all_for_profile(profile.id);
                     if self.launcher.draft.id == profile.id {
@@ -1171,6 +1301,8 @@ impl RustopApp {
                         self.launcher.draft.general.save_credentials = false;
                         self.launcher.password_input.clear();
                         self.launcher.gateway_password_input.clear();
+                        self.launcher.proxy_password_input.clear();
+                        self.launcher.proxy_password_loaded_from_keyring = false;
                         self.launcher.password_loaded_from_keyring = false;
                     }
                 }
@@ -1184,6 +1316,7 @@ impl RustopApp {
                 SessionCredentials {
                     rdp_password: cred_prompt.password,
                     gateway_password: cred_prompt.gateway_password,
+                    proxy_password: cred_prompt.proxy_password,
                 },
             );
         } else if cancel {
@@ -1787,6 +1920,9 @@ impl eframe::App for RustopApp {
         while let Ok(res) = self.ping_rx.try_recv() {
             self.launcher.ping_status = Some(res);
         }
+        while let Ok(res) = self.proxy_test_rx.try_recv() {
+            self.launcher.proxy_test_status = Some(res);
+        }
 
         // Pull interactive certificate verification prompt if one arrived during handshake
         if self.active_cert_prompt.is_none()
@@ -1804,7 +1940,8 @@ impl eframe::App for RustopApp {
             let profile = self.launcher.draft.clone();
             let pw = self.launcher.password_input.clone();
             let gw_pw = self.launcher.gateway_password_input.clone();
-            self.initiate_connect(&ctx, profile, pw, gw_pw, None);
+            let px_pw = self.launcher.proxy_password_input.clone();
+            self.initiate_connect(&ctx, profile, pw, gw_pw, px_pw, None);
         }
 
         self.render_top_tab_bar(ui);
@@ -1902,7 +2039,9 @@ impl eframe::App for RustopApp {
                                     .unwrap_or_else(|| {
                                         self.launcher.gateway_password_input.clone()
                                     });
-                                self.initiate_connect(&ctx, profile, pw, gw_pw, None);
+                                let px_pw = CredentialStore::get_proxy_password(profile.id)
+                                    .unwrap_or_else(|| self.launcher.proxy_password_input.clone());
+                                self.initiate_connect(&ctx, profile, pw, gw_pw, px_pw, None);
                             }
                         }
                         ViewerAction::BackToLauncher => {
@@ -1945,6 +2084,13 @@ fn load_keyring_passwords_into_launcher(launcher: &mut LauncherState) {
         launcher.gateway_password_input = gw;
     } else {
         launcher.gateway_password_input.clear();
+    }
+    if let Some(px) = CredentialStore::get_proxy_password(launcher.draft.id) {
+        launcher.proxy_password_input = px;
+        launcher.proxy_password_loaded_from_keyring = true;
+    } else {
+        launcher.proxy_password_input.clear();
+        launcher.proxy_password_loaded_from_keyring = false;
     }
 }
 

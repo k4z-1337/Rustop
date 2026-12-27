@@ -20,6 +20,10 @@ impl CredentialStore {
         format!("gw:{profile_id}")
     }
 
+    fn proxy_account(profile_id: Uuid) -> String {
+        format!("proxy:{profile_id}")
+    }
+
     pub fn set_rdp_password(profile_id: Uuid, password: &str) -> Result<()> {
         Self::set_secret(&Self::rdp_account(profile_id), password)
     }
@@ -44,12 +48,25 @@ impl CredentialStore {
         Self::delete_secret(&Self::gateway_account(profile_id))
     }
 
+    pub fn set_proxy_password(profile_id: Uuid, password: &str) -> Result<()> {
+        Self::set_secret(&Self::proxy_account(profile_id), password)
+    }
+
+    pub fn get_proxy_password(profile_id: Uuid) -> Option<String> {
+        Self::get_secret(&Self::proxy_account(profile_id))
+    }
+
+    pub fn delete_proxy_password(profile_id: Uuid) -> Result<()> {
+        Self::delete_secret(&Self::proxy_account(profile_id))
+    }
+
     pub fn delete_all_for_profile(profile_id: Uuid) {
         let _ = Self::delete_rdp_password(profile_id);
         let _ = Self::delete_gateway_password(profile_id);
+        let _ = Self::delete_proxy_password(profile_id);
     }
 
-    /// Deletes all saved RDP & Gateway passwords for every known profile ID, and on Windows
+    /// Deletes all saved RDP, Gateway, and Proxy passwords for every known profile ID, and on Windows
     /// also sweeps any orphaned `*.io.rustop.rdp` generic entries from Windows Credential Manager.
     pub fn delete_all_rustop_credentials(known_profile_ids: &[Uuid]) -> usize {
         let mut removed = 0usize;
@@ -60,6 +77,10 @@ impl CredentialStore {
             }
             if Self::get_gateway_password(id).is_some() {
                 let _ = Self::delete_gateway_password(id);
+                removed += 1;
+            }
+            if Self::get_proxy_password(id).is_some() {
+                let _ = Self::delete_proxy_password(id);
                 removed += 1;
             }
         }

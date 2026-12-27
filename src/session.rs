@@ -33,12 +33,14 @@ use crate::profile::{
     AudioPlaybackSetting, AudioQualitySetting, ConnectionProfile, ConnectionSpeed,
     DriveRedirectMode, GatewayMode, ProfileStore, RemoteGuardSetting, ScalingMode, ServerAuthLevel,
 };
+use crate::proxy::LocalProxyTunnel;
 
 /// Runtime credentials supplied for a single session (never persisted in profiles).
 #[derive(Debug, Clone, Default)]
 pub struct SessionCredentials {
     pub rdp_password: String,
     pub gateway_password: String,
+    pub proxy_password: String,
 }
 
 /// Decision returned by the user in the interactive Certificate Trust modal.
@@ -285,10 +287,37 @@ pub fn build_ironrdp_config(
     cert_prompt_tx: Option<std::sync::mpsc::Sender<CertTrustPrompt>>,
     repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<Config> {
+    build_ironrdp_config_with_connect_override(
+        profile,
+        creds,
+        session_id,
+        trusted_certs,
+        cert_prompt_tx,
+        repaint_cb,
+        None,
+    )
+}
+
+/// Builds an IronRDP `Config`, optionally dialing a local loopback proxy tunnel address
+/// while still validating and pinning TLS certificates against the real remote target endpoint.
+pub fn build_ironrdp_config_with_connect_override(
+    profile: &ConnectionProfile,
+    creds: &SessionCredentials,
+    session_id: Uuid,
+    trusted_certs: Arc<Mutex<TrustedCertStore>>,
+    cert_prompt_tx: Option<std::sync::mpsc::Sender<CertTrustPrompt>>,
+    repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
+    connect_override: Option<std::net::SocketAddr>,
+) -> Result<Config> {
     let (host, port) = profile.general.resolved_host_port();
     if host.is_empty() {
         bail!("Computer address cannot be empty");
     }
+    let real_endpoint = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
 
     let (username, domain) = profile.general.resolved_user_domain();
     let effective_username = if username.is_empty() {
@@ -318,8 +347,15 @@ pub fn build_ironrdp_config(
         _ => 32,
     };
 
+    let dial_destination = match connect_override {
+        Some(tunnel_addr) => {
+            Destination::from_parts(tunnel_addr.ip().to_string(), tunnel_addr.port())
+        }
+        None => Destination::from_parts(host.clone(), port),
+    };
+
     let mut builder = ConfigBuilder::new()
-        .with_destination(Destination::from_parts(host.clone(), port))
+        .with_destination(dial_destination)
         .with_username(effective_username.clone())
         .with_password(creds.rdp_password.clone())
         .with_client_name(client_name)
@@ -482,18 +518,21 @@ pub fn build_ironrdp_config(
         }
         ServerAuthLevel::WarnMe => {
             builder = builder.with_certificate_validation(CertificateValidation::Strict);
+            let pinned_endpoint = real_endpoint.clone();
             let cert_callback: ironrdp_tls::CertificateValidationCallback =
-                Arc::new(move |der: &[u8], endpoint: &str, err_msg: &str| {
-                    let info = CertificateInfo::from_der(der, endpoint, err_msg);
+                Arc::new(move |der: &[u8], _endpoint: &str, err_msg: &str| {
+                    let info = CertificateInfo::from_der(der, &pinned_endpoint, err_msg);
 
                     // 1. Sync with disk (in case another Rustop window trusted it) & check TOFU pin
                     let prev_fp = {
                         let mut guard = trusted_certs.lock().unwrap_or_else(|e| e.into_inner());
                         guard.reload_merge();
-                        if guard.is_trusted(endpoint, &info.fingerprint_sha256) {
+                        if guard.is_trusted(&pinned_endpoint, &info.fingerprint_sha256) {
                             return true;
                         }
-                        guard.previous_fingerprint(endpoint).map(str::to_owned)
+                        guard
+                            .previous_fingerprint(&pinned_endpoint)
+                            .map(str::to_owned)
                     };
 
                     // 2. Ask the user via the interactive Rustop Certificate Trust modal
@@ -590,6 +629,9 @@ pub struct ActiveSession {
     pub bar_collapsed: bool,
     /// Keeps the auto-hidden connection bar revealed briefly while interacting or hovering menus.
     pub bar_revealed: bool,
+    /// Last primary click timestamp and position on the fullscreen connection bar for reliable
+    /// Windows-style double-click-to-unmaximize detection anywhere on the bar.
+    pub bar_last_click: Option<(Instant, egui::Pos2)>,
     /// Sub-unit scroll remainder accumulators for smooth precision-touchpad scrolling.
     pub scroll_rem_x: f32,
     pub scroll_rem_y: f32,
@@ -604,6 +646,7 @@ pub struct ActiveSession {
     pub texture: Option<egui::TextureHandle>,
     pub last_pointer_gen: u64,
     pub cached_cursor_state: CachedCursorState,
+    _proxy_tunnel: Option<LocalProxyTunnel>,
     #[cfg(windows)]
     _win_clipboard: Option<ironrdp_cliprdr_native::WinClipboard>,
     #[cfg(windows)]
@@ -623,13 +666,36 @@ impl ActiveSession {
         repaint_cb: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         let id = Uuid::new_v4();
-        let config = build_ironrdp_config(
+        let (target_host, target_port) = profile.general.resolved_host_port();
+        if target_host.is_empty() {
+            bail!("Computer address cannot be empty");
+        }
+
+        // Start a per-session local loopback proxy tunnel when SOCKS5/SOCKS4/HTTP/HTTPS proxy is configured
+        let timeout = Duration::from_secs(profile.advanced.connection_timeout_secs.clamp(5, 300));
+        let proxy_tunnel = if profile.advanced.proxy.is_enabled() {
+            Some(LocalProxyTunnel::start(
+                rt_handle,
+                profile.advanced.proxy.clone(),
+                creds.proxy_password.clone(),
+                target_host.clone(),
+                target_port,
+                timeout,
+            )?)
+        } else {
+            None
+        };
+        let connect_override = proxy_tunnel.as_ref().map(LocalProxyTunnel::local_addr);
+        let proxy_error_slot = proxy_tunnel.as_ref().map(LocalProxyTunnel::error_slot);
+
+        let config = build_ironrdp_config_with_connect_override(
             &profile,
             &creds,
             id,
             trusted_certs,
             Some(cert_prompt_tx),
             Some(Arc::clone(&repaint_cb)),
+            connect_override,
         )?;
 
         let (width, height) = profile.display.sanitized_dimensions();
@@ -640,14 +706,25 @@ impl ActiveSession {
         )));
         {
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.push_log(format!(
-                "Connecting to {} ({}x{}, {} bpp, NLA={})",
-                config.destination(),
-                width,
-                height,
-                profile.display.color_depth.bits(),
-                profile.advanced.enable_nla
-            ));
+            if profile.advanced.proxy.is_enabled() {
+                st.push_log(format!(
+                    "Connecting to {target_host}:{target_port} via {} proxy {} ({}x{}, {} bpp, NLA={})",
+                    profile.advanced.proxy.kind.short_label(),
+                    profile.advanced.proxy.display_endpoint(),
+                    width,
+                    height,
+                    profile.display.color_depth.bits(),
+                    profile.advanced.enable_nla
+                ));
+            } else {
+                st.push_log(format!(
+                    "Connecting to {target_host}:{target_port} ({}x{}, {} bpp, NLA={})",
+                    width,
+                    height,
+                    profile.display.color_depth.bits(),
+                    profile.advanced.enable_nla
+                ));
+            }
         }
 
         let (output_tx, mut output_rx) = output_channel(64);
@@ -842,7 +919,13 @@ impl ActiveSession {
                         st.push_log(format!("Logon notice: {info:?}"));
                     }
                     RdpOutputEvent::ConnectionFailure(err) => {
-                        let msg = err.report().to_string();
+                        let proxy_err = proxy_error_slot
+                            .as_ref()
+                            .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()));
+                        let msg = match proxy_err {
+                            Some(pe) => format!("Proxy error: {pe}"),
+                            None => err.report().to_string(),
+                        };
                         error!(%msg, "RDP connection failure");
                         let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
                         st.state = SessionState::Failed(msg.clone());
@@ -857,7 +940,13 @@ impl ActiveSession {
                                 st.push_log(format!("Session ended: {msg}"));
                             }
                             Err(err) => {
-                                let msg = err.report().to_string();
+                                let proxy_err = proxy_error_slot
+                                    .as_ref()
+                                    .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()));
+                                let msg = match proxy_err {
+                                    Some(pe) => format!("Proxy error: {pe}"),
+                                    None => err.report().to_string(),
+                                };
                                 if !matches!(st.state, SessionState::Failed(_)) {
                                     st.state = SessionState::Disconnected(msg.clone());
                                 }
@@ -916,6 +1005,7 @@ impl ActiveSession {
             bar_last_width: 340.0,
             bar_collapsed: false,
             bar_revealed: false,
+            bar_last_click: None,
             scroll_rem_x: 0.0,
             scroll_rem_y: 0.0,
             clipboard_enabled,
@@ -929,6 +1019,7 @@ impl ActiveSession {
             texture: None,
             last_pointer_gen: 0,
             cached_cursor_state: CachedCursorState::Default,
+            _proxy_tunnel: proxy_tunnel,
             #[cfg(windows)]
             _win_clipboard: win_clipboard,
             #[cfg(windows)]

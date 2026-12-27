@@ -6179,10 +6179,11 @@ dependencies = [
 
 [[package]]
 name = "rustop"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "directories",
@@ -6204,6 +6205,7 @@ dependencies = [
  "rcgen",
  "rfd",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6211,6 +6213,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "toml 0.8.23",
  "tracing",

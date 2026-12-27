@@ -706,6 +706,137 @@ impl Default for GatewaySettings {
     }
 }
 
+/// Supported outbound proxy protocols for tunneling RDP connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProxyKind {
+    /// Direct TCP connection (no proxy).
+    #[default]
+    None,
+    /// SOCKS5 proxy (RFC 1928 / RFC 1929 auth + remote DNS resolution).
+    Socks5,
+    /// SOCKS4 / SOCKS4a proxy (supports IPv4 & remote DNS hostnames).
+    Socks4,
+    /// HTTP CONNECT tunnel proxy (RFC 9110 + Basic Proxy-Authorization).
+    Http,
+    /// HTTPS CONNECT tunnel proxy (TLS-encrypted connection to proxy + HTTP CONNECT).
+    Https,
+}
+
+impl ProxyKind {
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Socks5,
+        Self::Socks4,
+        Self::Http,
+        Self::Https,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None (Direct)",
+            Self::Socks5 => "SOCKS5",
+            Self::Socks4 => "SOCKS4 / 4a",
+            Self::Http => "HTTP (CONNECT)",
+            Self::Https => "HTTPS (TLS CONNECT)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "Direct",
+            Self::Socks5 => "SOCKS5",
+            Self::Socks4 => "SOCKS4",
+            Self::Http => "HTTP",
+            Self::Https => "HTTPS",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::None => 0,
+            Self::Socks5 | Self::Socks4 => 1080,
+            Self::Http => 8080,
+            Self::Https => 443,
+        }
+    }
+}
+
+/// Outbound proxy settings for an RDP connection profile.
+/// Proxy passwords are NEVER written to disk — they live exclusively in the OS Keyring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxySettings {
+    pub kind: ProxyKind,
+    /// Proxy server hostname or IP (optionally containing `:port`).
+    pub host: String,
+    /// Proxy port (defaults to 1080 for SOCKS, 8080 for HTTP, 443 for HTTPS).
+    pub port: u16,
+    /// Optional proxy username (SOCKS5 / HTTP / HTTPS) or UserID (SOCKS4).
+    pub username: String,
+    /// For HTTPS proxies only: allow self-signed / untrusted proxy TLS certificates.
+    pub accept_invalid_cert: bool,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        Self {
+            kind: ProxyKind::None,
+            host: String::new(),
+            port: 1080,
+            username: String::new(),
+            accept_invalid_cert: false,
+        }
+    }
+}
+
+impl ProxySettings {
+    /// Returns `true` when proxy tunneling is enabled and a proxy host is configured.
+    pub fn is_enabled(&self) -> bool {
+        self.kind != ProxyKind::None && !self.host.trim().is_empty()
+    }
+
+    /// Resolves `(host, port)` cleanly for IPv4, bracketed IPv6, and hostnames.
+    pub fn resolved_host_port(&self) -> (String, u16) {
+        let raw = self.host.trim();
+        let fallback_port = if self.port == 0 {
+            self.kind.default_port()
+        } else {
+            self.port
+        };
+        if raw.is_empty() {
+            return (String::new(), fallback_port);
+        }
+        if let Some(rest) = raw.strip_prefix('[')
+            && let Some((host, after)) = rest.split_once(']')
+        {
+            if let Some(port_str) = after.strip_prefix(':')
+                && let Ok(p) = port_str.parse::<u16>()
+            {
+                return (host.to_owned(), p);
+            }
+            return (host.to_owned(), fallback_port);
+        }
+        if raw.matches(':').count() == 1
+            && let Some((host, port_str)) = raw.rsplit_once(':')
+            && let Ok(p) = port_str.parse::<u16>()
+        {
+            return (host.trim().to_owned(), p);
+        }
+        (raw.to_owned(), fallback_port)
+    }
+
+    pub fn display_endpoint(&self) -> String {
+        let (h, p) = self.resolved_host_port();
+        if h.is_empty() {
+            String::new()
+        } else if h.contains(':') {
+            format!("[{h}]:{p}")
+        } else {
+            format!("{h}:{p}")
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdvancedSettings {
@@ -720,6 +851,7 @@ pub struct AdvancedSettings {
     pub load_balance_info: String,
     pub vm_id: String,
     pub gateway: GatewaySettings,
+    pub proxy: ProxySettings,
     pub connection_timeout_secs: u64,
 }
 
@@ -737,6 +869,7 @@ impl Default for AdvancedSettings {
             load_balance_info: String::new(),
             vm_id: String::new(),
             gateway: GatewaySettings::default(),
+            proxy: ProxySettings::default(),
             connection_timeout_secs: 30,
         }
     }

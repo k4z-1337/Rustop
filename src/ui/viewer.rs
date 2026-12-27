@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use egui::{
     Align, Color32, ColorImage, CursorIcon, Frame, Layout, Pos2, Rect, RichText, Sense, Stroke,
     TextureOptions, Vec2,
@@ -626,6 +628,9 @@ fn render_flat_connection_bar(
         return sliver_resp.inner.hovered();
     }
 
+    let mut over_control_button = false;
+    let mut want_unmaximize = false;
+
     let area_resp = egui::Area::new(ui.make_persistent_id("rustop_flat_conn_bar"))
         .fixed_pos(Pos2::new(bar_x, panel_rect.top()))
         .order(egui::Order::Foreground)
@@ -649,7 +654,7 @@ fn render_flat_connection_bar(
                     ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
                     ui.horizontal(|ui| {
                         // 1. Pin / Unpin (classic mstsc.exe pushpin)
-                        if flat_bar_icon_button(
+                        let pin_resp = flat_bar_icon_button(
                             ui,
                             BarIcon::Pin {
                                 pinned: session.pin_connection_bar,
@@ -661,14 +666,19 @@ fn render_flat_connection_bar(
                             } else {
                                 "Pin connection bar"
                             },
-                        )
-                        .clicked()
+                        );
+                        if pin_resp.hovered()
+                            || pin_resp.clicked()
+                            || pin_resp.is_pointer_button_down_on()
                         {
+                            over_control_button = true;
+                        }
+                        if pin_resp.clicked() {
                             session.pin_connection_bar = !session.pin_connection_bar;
                         }
 
                         // 1b. Screen Capture Shield toggle (blacks out window from OBS/Discord/Zoom/screenshots)
-                        if flat_bar_icon_button(
+                        let shield_resp = flat_bar_icon_button(
                             ui,
                             BarIcon::Shield {
                                 active: protect_from_capture,
@@ -680,9 +690,14 @@ fn render_flat_connection_bar(
                             } else {
                                 "Screen Capture Protection: OFF (Ctrl+Alt+P to black out from screensharing)"
                             },
-                        )
-                        .clicked()
+                        );
+                        if shield_resp.hovered()
+                            || shield_resp.clicked()
+                            || shield_resp.is_pointer_button_down_on()
                         {
+                            over_control_button = true;
+                        }
+                        if shield_resp.clicked() {
                             actions.push(ViewerAction::ToggleCaptureProtection);
                         }
 
@@ -746,8 +761,17 @@ fn render_flat_connection_bar(
                         );
                         ui.painter().galley(text_pos, title_galley, Color32::WHITE);
 
-                        if drag_resp.dragged() {
+                        // Require a 5px drag deadzone before moving the bar so fast double-clicks
+                        // with slight mouse jitter never shift the bar or cancel double-click!
+                        let moved_past_deadzone = ctx.input(|i| {
+                            match (i.pointer.press_origin(), i.pointer.interact_pos()) {
+                                (Some(orig), Some(cur)) => orig.distance(cur) >= 5.0,
+                                _ => false,
+                            }
+                        });
+                        if drag_resp.dragged() && moved_past_deadzone {
                             ctx.set_cursor_icon(CursorIcon::Grabbing);
+                            session.bar_last_click = None;
                             let travel = (panel_rect.width() - session.bar_last_width).max(1.0);
                             session.bar_x_ratio = (session.bar_x_ratio
                                 + drag_resp.drag_delta().x / travel)
@@ -769,17 +793,17 @@ fn render_flat_connection_bar(
                             ctx.set_cursor_icon(CursorIcon::Grab);
                         }
 
-                        // Classic Windows title-bar double-click toggles Full Screen / Restore
-                        if drag_resp.double_clicked() {
-                            actions.push(ViewerAction::ToggleFullscreen);
+                        // Classic Windows title-bar double-click exits Full Screen / unmaximizes
+                        if drag_resp.double_clicked_by(egui::PointerButton::Primary) {
+                            want_unmaximize = true;
                         }
 
                         drag_resp.on_hover_text(
-                            "Drag left/right to move bar • Drag down or double-click to restore & move window",
+                            "Drag left/right to move bar • Drag down or double-click anywhere on bar to restore window",
                         );
 
                         // 3. Shrink / Expand chevron
-                        if flat_bar_icon_button(
+                        let shrink_resp = flat_bar_icon_button(
                             ui,
                             if session.bar_collapsed {
                                 BarIcon::ChevronRight
@@ -793,9 +817,14 @@ fn render_flat_connection_bar(
                             } else {
                                 "Shrink connection bar"
                             },
-                        )
-                        .clicked()
+                        );
+                        if shrink_resp.hovered()
+                            || shrink_resp.clicked()
+                            || shrink_resp.is_pointer_button_down_on()
                         {
+                            over_control_button = true;
+                        }
+                        if shrink_resp.clicked() {
                             session.bar_collapsed = !session.bar_collapsed;
                         }
 
@@ -813,148 +842,232 @@ fn render_flat_connection_bar(
                                 ui.visuals_mut().widgets.open.weak_bg_fill = hover_light;
                                 ui.visuals_mut().widgets.open.bg_fill = hover_light;
                                 ui.visuals_mut().widgets.open.bg_stroke = Stroke::NONE;
-                                ui.menu_button(
-                                    RichText::new("▾").color(Color32::WHITE).size(12.5),
-                                    |ui| {
-                                        *ui.visuals_mut() = default_visuals.clone();
-                                        ui.label(RichText::new("Send Keys").weak().small());
-                                        if ui.button("Ctrl+Alt+Del").clicked() {
-                                            session.send_operations(combo_ctrl_alt_del());
-                                            ui.close();
-                                        }
-                                        if ui.button("Windows Key").clicked() {
-                                            session.send_operations(combo_win_key());
-                                            ui.close();
-                                        }
-                                        if ui.button("Alt+Tab").clicked() {
-                                            session.send_operations(combo_alt_tab());
-                                            ui.close();
-                                        }
-                                        if ui.button("Task Manager (Ctrl+Shift+Esc)").clicked() {
-                                            session.send_operations(combo_task_manager());
-                                            ui.close();
-                                        }
-                                        if ui.button("Alt+F4").clicked() {
-                                            session.send_operations(combo_alt_f4());
-                                            ui.close();
-                                        }
-                                        if ui.button("PrintScreen").clicked() {
-                                            session.send_operations(combo_print_screen());
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        ui.label(RichText::new("Display Scaling").weak().small());
-                                        for mode in [
-                                            ScalingMode::DynamicResize,
-                                            ScalingMode::FitToWindow,
-                                            ScalingMode::NativeOneToOne,
-                                        ] {
+                                let menu_resp = ui
+                                    .menu_button(
+                                        RichText::new("▾").color(Color32::WHITE).size(12.5),
+                                        |ui| {
+                                            *ui.visuals_mut() = default_visuals.clone();
+                                            ui.label(RichText::new("Send Keys").weak().small());
+                                            if ui.button("Ctrl+Alt+Del").clicked() {
+                                                session.send_operations(combo_ctrl_alt_del());
+                                                ui.close();
+                                            }
+                                            if ui.button("Windows Key").clicked() {
+                                                session.send_operations(combo_win_key());
+                                                ui.close();
+                                            }
+                                            if ui.button("Alt+Tab").clicked() {
+                                                session.send_operations(combo_alt_tab());
+                                                ui.close();
+                                            }
+                                            if ui.button("Task Manager (Ctrl+Shift+Esc)").clicked()
+                                            {
+                                                session.send_operations(combo_task_manager());
+                                                ui.close();
+                                            }
+                                            if ui.button("Alt+F4").clicked() {
+                                                session.send_operations(combo_alt_f4());
+                                                ui.close();
+                                            }
+                                            if ui.button("PrintScreen").clicked() {
+                                                session.send_operations(combo_print_screen());
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            ui.label(
+                                                RichText::new("Display Scaling").weak().small(),
+                                            );
+                                            for mode in [
+                                                ScalingMode::DynamicResize,
+                                                ScalingMode::FitToWindow,
+                                                ScalingMode::NativeOneToOne,
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        session.scaling_mode == mode,
+                                                        mode.label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    session.scaling_mode = mode;
+                                                    ui.close();
+                                                }
+                                            }
+                                            ui.separator();
+                                            ui.label(RichText::new("Privacy").weak().small());
+                                            let mut cap_on = protect_from_capture;
                                             if ui
-                                                .selectable_label(
-                                                    session.scaling_mode == mode,
-                                                    mode.label(),
+                                                .checkbox(
+                                                    &mut cap_on,
+                                                    "Block Screen Capture (Ctrl+Alt+P)",
                                                 )
                                                 .clicked()
                                             {
-                                                session.scaling_mode = mode;
+                                                actions.push(ViewerAction::ToggleCaptureProtection);
                                                 ui.close();
                                             }
-                                        }
-                                        ui.separator();
-                                        ui.label(RichText::new("Privacy").weak().small());
-                                        let mut cap_on = protect_from_capture;
-                                        if ui
-                                            .checkbox(
-                                                &mut cap_on,
-                                                "Block Screen Capture (Ctrl+Alt+P)",
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(ViewerAction::ToggleCaptureProtection);
-                                            ui.close();
-                                        }
-                                        let mut mask_on = mask_addresses;
-                                        if ui.checkbox(&mut mask_on, "Mask IP / Hostname").clicked()
-                                        {
-                                            actions.push(ViewerAction::ToggleMaskAddresses);
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        if ui.button("Save Screenshot (PNG)...").clicked() {
-                                            actions.push(ViewerAction::SaveScreenshot);
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .checkbox(show_diagnostics, "Session Diagnostics")
-                                            .clicked()
-                                        {
-                                            ui.close();
-                                        }
-                                        if *state == SessionState::Connected {
+                                            let mut mask_on = mask_addresses;
+                                            if ui
+                                                .checkbox(&mut mask_on, "Mask IP / Hostname")
+                                                .clicked()
+                                            {
+                                                actions.push(ViewerAction::ToggleMaskAddresses);
+                                                ui.close();
+                                            }
                                             ui.separator();
-                                            let stats = match telemetry.average_rtt_ms {
-                                                Some(rtt) => format!(
-                                                    "{rtt} ms • {:.0} fps • {}",
-                                                    telemetry.fps,
-                                                    if telemetry.tls_active { "TLS" } else { "RDP" }
-                                                ),
-                                                None => format!(
-                                                    "{:.0} fps • {}",
-                                                    telemetry.fps,
-                                                    if telemetry.tls_active { "TLS" } else { "RDP" }
-                                                ),
-                                            };
-                                            ui.label(RichText::new(stats).weak().small());
-                                        }
-                                    },
-                                )
-                                .response
-                                .on_hover_text("Keys, Scaling, Screenshot & Diagnostics");
+                                            if ui.button("Save Screenshot (PNG)...").clicked() {
+                                                actions.push(ViewerAction::SaveScreenshot);
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .checkbox(show_diagnostics, "Session Diagnostics")
+                                                .clicked()
+                                            {
+                                                ui.close();
+                                            }
+                                            if *state == SessionState::Connected {
+                                                ui.separator();
+                                                let stats = match telemetry.average_rtt_ms {
+                                                    Some(rtt) => format!(
+                                                        "{rtt} ms • {:.0} fps • {}",
+                                                        telemetry.fps,
+                                                        if telemetry.tls_active {
+                                                            "TLS"
+                                                        } else {
+                                                            "RDP"
+                                                        }
+                                                    ),
+                                                    None => format!(
+                                                        "{:.0} fps • {}",
+                                                        telemetry.fps,
+                                                        if telemetry.tls_active {
+                                                            "TLS"
+                                                        } else {
+                                                            "RDP"
+                                                        }
+                                                    ),
+                                                };
+                                                ui.label(RichText::new(stats).weak().small());
+                                            }
+                                        },
+                                    )
+                                    .response;
+                                if menu_resp.hovered()
+                                    || menu_resp.clicked()
+                                    || menu_resp.is_pointer_button_down_on()
+                                {
+                                    over_control_button = true;
+                                }
+                                menu_resp.on_hover_text("Keys, Scaling, Screenshot & Diagnostics");
                             });
 
                             // 5. Classic Windows Caption Controls: Minimize, Restore, Close
-                            if flat_bar_icon_button(
+                            let min_resp = flat_bar_icon_button(
                                 ui,
                                 BarIcon::Minimize,
                                 24.0,
                                 hover_light,
                                 "Minimize",
-                            )
-                            .clicked()
+                            );
+                            if min_resp.hovered()
+                                || min_resp.clicked()
+                                || min_resp.is_pointer_button_down_on()
                             {
+                                over_control_button = true;
+                            }
+                            if min_resp.clicked() {
                                 actions.push(ViewerAction::Minimize);
                             }
 
-                            if flat_bar_icon_button(
+                            let restore_resp = flat_bar_icon_button(
                                 ui,
                                 BarIcon::Restore,
                                 24.0,
                                 hover_light,
                                 "Restore Down (Ctrl+Alt+Enter)",
-                            )
-                            .clicked()
+                            );
+                            if restore_resp.hovered()
+                                || restore_resp.clicked()
+                                || restore_resp.is_pointer_button_down_on()
                             {
+                                over_control_button = true;
+                            }
+                            if restore_resp.clicked() {
                                 actions.push(ViewerAction::ToggleFullscreen);
                             }
                         }
 
                         // Close / Disconnect button (always accessible even when shrunk)
-                        if flat_bar_icon_button(
+                        let close_resp = flat_bar_icon_button(
                             ui,
                             BarIcon::Close,
                             24.0,
                             hover_close,
                             "Disconnect session",
-                        )
-                        .clicked()
+                        );
+                        if close_resp.hovered()
+                            || close_resp.clicked()
+                            || close_resp.is_pointer_button_down_on()
                         {
+                            over_control_button = true;
+                        }
+                        if close_resp.clicked() {
                             actions.push(ViewerAction::Disconnect);
                         }
                     });
                 });
         });
 
-    session.bar_last_width = area_resp.response.rect.width().max(80.0);
+    let bar_rect = area_resp.response.rect;
+    session.bar_last_width = bar_rect.width().max(80.0);
+
+    // Windows-native double-click anywhere on the non-button surface of the fullscreen bar
+    // (title grip, margins, borders, or spacing) immediately unmaximizes / restores the window.
+    if over_control_button || menu_open {
+        session.bar_last_click = None;
+    } else {
+        let primary_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+        let primary_dbl = ctx.input(|i| {
+            i.pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+        });
+        let active_pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+
+        if let Some(pos) = active_pos
+            && bar_rect.contains(pos)
+        {
+            if primary_pressed {
+                let now = Instant::now();
+                let is_second_click = session.bar_last_click.is_some_and(|(prev_t, prev_pos)| {
+                    now.duration_since(prev_t) <= Duration::from_millis(500)
+                        && pos.distance(prev_pos) <= 12.0
+                });
+                if is_second_click {
+                    session.bar_last_click = None;
+                    want_unmaximize = true;
+                } else {
+                    session.bar_last_click = Some((now, pos));
+                }
+            } else if primary_dbl {
+                session.bar_last_click = None;
+                want_unmaximize = true;
+            }
+        } else if primary_pressed {
+            session.bar_last_click = None;
+        }
+    }
+
+    if want_unmaximize && is_fullscreen {
+        session.bar_last_click = None;
+        session.release_all_input();
+        if !actions
+            .iter()
+            .any(|a| matches!(a, ViewerAction::ToggleFullscreen))
+        {
+            actions.push(ViewerAction::ToggleFullscreen);
+        }
+    }
+
     area_resp.response.contains_pointer() || dragging_bar || menu_open
 }
 

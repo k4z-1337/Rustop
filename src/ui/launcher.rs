@@ -6,9 +6,10 @@ use uuid::Uuid;
 use crate::privacy::{mask_host, mask_username};
 use crate::profile::{
     AudioPlaybackSetting, AudioQualitySetting, ColorDepth, ConnectionProfile, ConnectionSpeed,
-    DriveRedirectMode, GatewayMode, KeyboardHookMode, ProfileStore, RESOLUTION_PRESETS,
+    DriveRedirectMode, GatewayMode, KeyboardHookMode, ProfileStore, ProxyKind, RESOLUTION_PRESETS,
     RemoteGuardSetting, SCALE_FACTORS, ScalingMode, ServerAuthLevel, SharedFolder,
 };
+use crate::proxy::parse_proxy_uri;
 
 pub const COMPACT_SIZE: [f32; 2] = [476.0, 266.0];
 pub const EXPANDED_SIZE: [f32; 2] = [476.0, 575.0];
@@ -20,6 +21,7 @@ pub enum OptionsTab {
     Display,
     LocalResources,
     Experience,
+    Proxy,
     Advanced,
 }
 
@@ -29,6 +31,7 @@ impl OptionsTab {
         Self::Display,
         Self::LocalResources,
         Self::Experience,
+        Self::Proxy,
         Self::Advanced,
     ];
 
@@ -38,6 +41,7 @@ impl OptionsTab {
             Self::Display => "Display",
             Self::LocalResources => "Local Resources",
             Self::Experience => "Experience",
+            Self::Proxy => "Proxy",
             Self::Advanced => "Advanced",
         }
     }
@@ -56,8 +60,10 @@ pub enum LauncherAction {
     ImportRdpFile,
     ExportRdpFile,
     TestPing,
+    TestProxy,
     SendWol,
     ClearSavedPassword,
+    ClearSavedProxyPassword,
     OpenHelp,
     OpenTrustedCerts,
     ToggleOptions(bool),
@@ -71,6 +77,11 @@ pub struct LauncherState {
     pub draft: ConnectionProfile,
     pub password_input: String,
     pub gateway_password_input: String,
+    pub proxy_password_input: String,
+    pub proxy_show_password: bool,
+    pub proxy_password_loaded_from_keyring: bool,
+    pub proxy_uri_paste: String,
+    pub proxy_test_status: Option<(bool, String)>,
     pub password_loaded_from_keyring: bool,
     pub show_options: bool,
     pub active_tab: OptionsTab,
@@ -91,6 +102,11 @@ impl Default for LauncherState {
             draft: ConnectionProfile::default(),
             password_input: String::new(),
             gateway_password_input: String::new(),
+            proxy_password_input: String::new(),
+            proxy_show_password: false,
+            proxy_password_loaded_from_keyring: false,
+            proxy_uri_paste: String::new(),
+            proxy_test_status: None,
             password_loaded_from_keyring: false,
             show_options: false,
             active_tab: OptionsTab::General,
@@ -336,9 +352,31 @@ impl LauncherState {
                     }
                 });
                 ui.end_row();
+
+                if self.draft.advanced.proxy.is_enabled() {
+                    ui.label("Proxy:");
+                    let proxy_ep = if store.mask_addresses {
+                        mask_host(&self.draft.advanced.proxy.display_endpoint())
+                    } else {
+                        self.draft.advanced.proxy.display_endpoint()
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  •  {proxy_ep}",
+                            self.draft.advanced.proxy.kind.short_label()
+                        ))
+                        .color(Color32::from_rgb(90, 175, 250))
+                        .size(12.0),
+                    );
+                    ui.end_row();
+                }
             });
 
-        ui.add_space(12.0);
+        ui.add_space(if self.draft.advanced.proxy.is_enabled() {
+            6.0
+        } else {
+            12.0
+        });
         if let Some((ok, msg)) = &self.status_banner {
             let col = if *ok {
                 Color32::from_rgb(30, 135, 70)
@@ -399,7 +437,7 @@ impl LauncherState {
                 } else {
                     Color32::from_rgb(196, 196, 196)
                 };
-                let btn = egui::Button::new(RichText::new(tab.label()).size(12.5))
+                let btn = egui::Button::new(RichText::new(tab.label()).size(12.0))
                     .fill(tab_bg)
                     .stroke(Stroke::new(1.0, border))
                     .corner_radius(CornerRadius {
@@ -451,6 +489,7 @@ impl LauncherState {
                             OptionsTab::Display => self.render_tab_display(ui, dark),
                             OptionsTab::LocalResources => self.render_tab_local_resources(ui, dark),
                             OptionsTab::Experience => self.render_tab_experience(ui, dark),
+                            OptionsTab::Proxy => self.render_tab_proxy(ui, store, actions, dark),
                             OptionsTab::Advanced => self.render_tab_advanced(ui, actions, dark),
                         }
                     });
@@ -1482,6 +1521,226 @@ impl LauncherState {
                     });
             });
         }
+    }
+
+    // ── Proxy Tab (SOCKS5 / SOCKS4 / SOCKS4a / HTTP / HTTPS) ─────────────────
+
+    fn render_tab_proxy(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &ProfileStore,
+        actions: &mut Vec<LauncherAction>,
+        dark: bool,
+    ) {
+        group_box(
+            ui,
+            "Outbound Proxy (SOCKS5 / SOCKS4 / HTTP / HTTPS)",
+            dark,
+            |ui| {
+                // Quick paste URI bar for 1-click import of socks5://user:pass@host:port or host:port:user:pass
+                ui.horizontal(|ui| {
+                ui.label(RichText::new("Quick paste:").small().weak());
+                let paste_w = (ui.available_width() - 62.0).max(150.0);
+                let paste_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.proxy_uri_paste)
+                        .password(store.mask_addresses)
+                        .hint_text("socks5://user:pass@host:1080  or  host:port:user:pass")
+                        .desired_width(paste_w),
+                );
+                let do_parse = ui.button("Apply").clicked()
+                    || (paste_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if do_parse && !self.proxy_uri_paste.trim().is_empty() {
+                    if let Some(parsed) = parse_proxy_uri(&self.proxy_uri_paste) {
+                        if let Some(k) = parsed.kind {
+                            self.draft.advanced.proxy.kind = k;
+                        } else if self.draft.advanced.proxy.kind == ProxyKind::None {
+                            self.draft.advanced.proxy.kind = ProxyKind::Socks5;
+                        }
+                        self.draft.advanced.proxy.host = parsed.host;
+                        if let Some(p) = parsed.port {
+                            self.draft.advanced.proxy.port = p;
+                        } else {
+                            self.draft.advanced.proxy.port =
+                                self.draft.advanced.proxy.kind.default_port();
+                        }
+                        if let Some(u) = parsed.username {
+                            self.draft.advanced.proxy.username = u;
+                        }
+                        if let Some(pw) = parsed.password {
+                            self.proxy_password_input = pw;
+                        }
+                        self.proxy_uri_paste.clear();
+                        self.proxy_test_status = Some((
+                            true,
+                            format!(
+                                "Applied {} proxy ({}).",
+                                self.draft.advanced.proxy.kind.short_label(),
+                                if store.mask_addresses {
+                                    mask_host(&self.draft.advanced.proxy.display_endpoint())
+                                } else {
+                                    self.draft.advanced.proxy.display_endpoint()
+                                }
+                            ),
+                        ));
+                    } else {
+                        self.proxy_test_status = Some((
+                            false,
+                            "Could not parse proxy string. Try socks5://host:1080 or http://user:pass@host:8080."
+                                .to_owned(),
+                        ));
+                    }
+                }
+            });
+
+                ui.add_space(8.0);
+                egui::Grid::new("proxy_settings_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .min_col_width(86.0)
+                    .show(ui, |ui| {
+                        ui.label("Proxy type:");
+                        let prev_kind = self.draft.advanced.proxy.kind;
+                        egui::ComboBox::from_id_salt("proxy_kind_combo")
+                            .width(220.0)
+                            .selected_text(self.draft.advanced.proxy.kind.label())
+                            .show_ui(ui, |ui| {
+                                for &k in ProxyKind::ALL {
+                                    ui.selectable_value(
+                                        &mut self.draft.advanced.proxy.kind,
+                                        k,
+                                        k.label(),
+                                    );
+                                }
+                            });
+                        if self.draft.advanced.proxy.kind != prev_kind {
+                            self.proxy_test_status = None;
+                            if self.draft.advanced.proxy.kind != ProxyKind::None
+                                && (self.draft.advanced.proxy.port == 0
+                                    || self.draft.advanced.proxy.port == prev_kind.default_port())
+                            {
+                                self.draft.advanced.proxy.port =
+                                    self.draft.advanced.proxy.kind.default_port();
+                            }
+                        }
+                        ui.end_row();
+
+                        let enabled = self.draft.advanced.proxy.kind != ProxyKind::None;
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.label("Proxy server:");
+                        });
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                let host_w = (ui.available_width() - 96.0).max(140.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.draft.advanced.proxy.host)
+                                        .password(store.mask_addresses)
+                                        .hint_text("127.0.0.1 or proxy.example.com")
+                                        .desired_width(host_w),
+                                );
+                                ui.label("Port:");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.draft.advanced.proxy.port)
+                                        .range(1..=65535),
+                                );
+                            });
+                        });
+                        ui.end_row();
+
+                        let user_lbl = if self.draft.advanced.proxy.kind == ProxyKind::Socks4 {
+                            "UserID:"
+                        } else {
+                            "Username:"
+                        };
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.label(user_lbl);
+                        });
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.draft.advanced.proxy.username)
+                                    .password(store.mask_addresses)
+                                    .hint_text("Optional")
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                        ui.end_row();
+
+                        if self.draft.advanced.proxy.kind != ProxyKind::Socks4 {
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.label("Password:");
+                            });
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.horizontal(|ui| {
+                                    let pw_w = (ui.available_width() - 52.0).max(140.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.proxy_password_input)
+                                            .password(!self.proxy_show_password)
+                                            .hint_text(if self.proxy_password_loaded_from_keyring {
+                                                "Saved in OS Keyring"
+                                            } else {
+                                                "Optional (stored in OS Keyring)"
+                                            })
+                                            .desired_width(pw_w),
+                                    );
+                                    let eye = if self.proxy_show_password {
+                                        "Hide"
+                                    } else {
+                                        "Show"
+                                    };
+                                    if ui.button(eye).clicked() {
+                                        self.proxy_show_password = !self.proxy_show_password;
+                                    }
+                                });
+                            });
+                            ui.end_row();
+                        }
+                    });
+
+                if self.draft.advanced.proxy.kind == ProxyKind::Https {
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.draft.advanced.proxy.accept_invalid_cert,
+                        "Allow self-signed / untrusted HTTPS proxy certificate",
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let can_test = self.draft.advanced.proxy.is_enabled();
+                    if ui
+                        .add_enabled(can_test, egui::Button::new("Test Proxy"))
+                        .on_hover_text(
+                            "Connect through this proxy to the remote computer (or test proxy reachability if Computer is blank)",
+                        )
+                        .clicked()
+                    {
+                        actions.push(LauncherAction::TestProxy);
+                    }
+                    if self.proxy_password_loaded_from_keyring
+                        && ui.small_button("Clear saved proxy pass").clicked()
+                    {
+                        actions.push(LauncherAction::ClearSavedProxyPassword);
+                    }
+                });
+                if let Some((ok, text)) = &self.proxy_test_status {
+                    ui.add_space(4.0);
+                    let col = if *ok {
+                        Color32::from_rgb(40, 165, 90)
+                    } else {
+                        Color32::from_rgb(220, 70, 70)
+                    };
+                    ui.label(RichText::new(text).color(col).small());
+                }
+
+                ui.add_space(6.0);
+                ui.label(
+                RichText::new(
+                    "SOCKS5 and SOCKS4a resolve remote hostnames through the proxy (zero DNS leak). Proxy passwords are saved securely in your OS Keyring, never in plain text.",
+                )
+                .weak()
+                .size(11.0),
+            );
+            },
+        );
     }
 }
 
