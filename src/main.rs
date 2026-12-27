@@ -34,7 +34,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Initialize Windows OLE STA on the main UI thread before eframe/WinClipboard run
+    // Initialize Windows OLE STA & explicit AppUserModelID before creating window so
+    // WinClipboard and the Windows Taskbar Jump List attach reliably to pinned/active icons.
+    rustop::jumplist::init_app_user_model_id();
     #[cfg(windows)]
     {
         let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };

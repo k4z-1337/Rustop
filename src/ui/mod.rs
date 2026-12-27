@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::certs::TrustedCertStore;
 use crate::cli::CliArgs;
 use crate::credentials::CredentialStore;
+use crate::jumplist::{clear_jump_list, sync_jump_list};
 use crate::keymap::{
     combo_alt_f4, combo_alt_tab, combo_ctrl_alt_del, combo_print_screen, combo_task_manager,
     combo_win_key,
@@ -156,8 +157,17 @@ impl RustopApp {
         if !cli.public_mode {
             load_keyring_passwords_into_launcher(&mut launcher);
         }
+        // Auto-migrate any legacy inline `host:port:user:pass` pasted into `proxy.host`
+        if let Some(inline_pw) = launcher.draft.advanced.proxy.normalize_inline_host()
+            && launcher.proxy_password_input.is_empty()
+        {
+            launcher.proxy_password_input = inline_pw;
+        }
         if let Some(cli_proxy_pw) = cli.proxy_password() {
             launcher.proxy_password_input = cli_proxy_pw;
+        }
+        if !cli.public_mode {
+            sync_jump_list(&store);
         }
 
         let (cert_prompt_tx, cert_prompt_rx) = std::sync::mpsc::channel();
@@ -233,6 +243,7 @@ impl RustopApp {
         self.store.mask_addresses = !self.store.mask_addresses;
         if !self.public_mode {
             let _ = self.store.save_default();
+            sync_jump_list(&self.store);
         }
         self.sync_window_title(ctx);
     }
@@ -278,6 +289,7 @@ impl RustopApp {
 
         self.store.clear_all_stored_connections();
         let _ = self.store.save_default();
+        clear_jump_list();
 
         if let Ok(mut certs) = self.trusted_certs.lock() {
             certs.entries.clear();
@@ -410,6 +422,7 @@ impl RustopApp {
             if let Err(err) = self.store.save_default() {
                 warn!(%err, "Failed to persist last-connected profile");
             }
+            sync_jump_list(&self.store);
         }
 
         let ctx_clone = ctx.clone();
@@ -566,6 +579,12 @@ impl RustopApp {
             p.id = Uuid::new_v4();
             self.launcher.draft.id = p.id;
         }
+        if let Some(inline_pw) = p.advanced.proxy.normalize_inline_host() {
+            if self.launcher.proxy_password_input.is_empty() {
+                self.launcher.proxy_password_input = inline_pw;
+            }
+            self.launcher.draft.advanced.proxy = p.advanced.proxy.clone();
+        }
         if p.name.trim().is_empty() {
             p.name = p.display_title();
         }
@@ -600,6 +619,9 @@ impl RustopApp {
 
         match self.store.save_default() {
             Ok(()) => {
+                if !self.public_mode {
+                    sync_jump_list(&self.store);
+                }
                 self.launcher.status_banner =
                     Some((true, format!("Saved profile '{}'.", p.display_title())));
             }
@@ -614,6 +636,12 @@ impl RustopApp {
         for action in actions {
             match action {
                 LauncherAction::Connect => {
+                    if let Some(inline_pw) =
+                        self.launcher.draft.advanced.proxy.normalize_inline_host()
+                        && self.launcher.proxy_password_input.is_empty()
+                    {
+                        self.launcher.proxy_password_input = inline_pw;
+                    }
                     let mut profile = self.launcher.draft.clone();
                     let (host, port) = profile.general.resolved_host_port();
                     // Align with any existing saved profile for this host:port so keyring credentials match
@@ -720,12 +748,23 @@ impl RustopApp {
                         self.launcher.ping_status = None;
                         self.launcher.status_banner = None;
                         load_keyring_passwords_into_launcher(&mut self.launcher);
+                        if let Some(inline_pw) =
+                            self.launcher.draft.advanced.proxy.normalize_inline_host()
+                            && self.launcher.proxy_password_input.is_empty()
+                        {
+                            self.launcher.proxy_password_input = inline_pw;
+                        }
+                        let sz = self.desired_launcher_size();
+                        self.ensure_compact_size(ctx, sz);
                     }
                 }
                 LauncherAction::DeleteProfile(id) => {
                     if let Some(removed) = self.store.remove_profile(id) {
                         CredentialStore::delete_all_for_profile(id);
                         let _ = self.store.save_default();
+                        if !self.public_mode {
+                            sync_jump_list(&self.store);
+                        }
                         if self.launcher.draft.id == id {
                             self.launcher.draft =
                                 self.store.profiles.first().cloned().unwrap_or_default();
@@ -744,6 +783,9 @@ impl RustopApp {
                             self.launcher.draft.favorite = p.favorite;
                         }
                         let _ = self.store.save_default();
+                        if !self.public_mode {
+                            sync_jump_list(&self.store);
+                        }
                     }
                 }
                 LauncherAction::ImportRdpFile => {

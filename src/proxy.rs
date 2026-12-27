@@ -73,7 +73,25 @@ pub fn parse_proxy_uri(input: &str) -> Option<ParsedProxyUri> {
         });
     }
 
-    // 2. Provider 4-part format: `host:port:user:pass` (only when not bracketed IPv6)
+    // 2. Bare `user[:pass]@host[:port]` (without scheme)
+    if let Some((userinfo, hostport)) = trimmed.rsplit_once('@')
+        && !userinfo.is_empty()
+        && let Some((host, port)) = split_host_opt_port(hostport)
+    {
+        let (username, password) = match userinfo.split_once(':') {
+            Some((usr, pw)) => (Some(percent_decode(usr)), Some(percent_decode(pw))),
+            None => (Some(percent_decode(userinfo)), None),
+        };
+        return Some(ParsedProxyUri {
+            kind: None,
+            host,
+            port,
+            username,
+            password,
+        });
+    }
+
+    // 3. Provider 4-part format: `host:port:user:pass` (only when not bracketed IPv6)
     if !trimmed.starts_with('[') {
         let parts: Vec<&str> = trimmed.splitn(4, ':').collect();
         if parts.len() == 4
@@ -90,7 +108,7 @@ pub fn parse_proxy_uri(input: &str) -> Option<ParsedProxyUri> {
         }
     }
 
-    // 3. Plain `host:port` or `[::1]:port`
+    // 4. Plain `host:port` or `[::1]:port`
     let (host, port) = split_host_opt_port(trimmed)?;
     Some(ParsedProxyUri {
         kind: None,
@@ -206,6 +224,21 @@ pub async fn connect_via_proxy(
     timeout: Duration,
 ) -> Result<ProxyStream> {
     let (proxy_host, proxy_port) = proxy.resolved_host_port();
+    let (effective_user, effective_pass): (String, String) = {
+        let mut copy = proxy.clone();
+        let inline_pw = copy.normalize_inline_host();
+        let u = if !proxy.username.trim().is_empty() {
+            proxy.username.trim().to_owned()
+        } else {
+            copy.username.trim().to_owned()
+        };
+        let p = if !proxy_password.is_empty() {
+            proxy_password.to_owned()
+        } else {
+            inline_pw.unwrap_or_default()
+        };
+        (u, p)
+    };
     if proxy_host.is_empty() {
         bail!("Proxy server address is empty.");
     }
@@ -229,8 +262,8 @@ pub async fn connect_via_proxy(
             ProxyKind::Socks5 => {
                 socks5_handshake(
                     &mut tcp,
-                    proxy.username.trim(),
-                    proxy_password,
+                    effective_user.as_str(),
+                    effective_pass.as_str(),
                     target_host,
                     target_port,
                 )
@@ -238,14 +271,15 @@ pub async fn connect_via_proxy(
                 Ok(ProxyStream::Plain(tcp))
             }
             ProxyKind::Socks4 => {
-                socks4_handshake(&mut tcp, proxy.username.trim(), target_host, target_port).await?;
+                socks4_handshake(&mut tcp, effective_user.as_str(), target_host, target_port)
+                    .await?;
                 Ok(ProxyStream::Plain(tcp))
             }
             ProxyKind::Http => {
                 http_connect_handshake(
                     &mut tcp,
-                    proxy.username.trim(),
-                    proxy_password,
+                    effective_user.as_str(),
+                    effective_pass.as_str(),
                     target_host,
                     target_port,
                 )
@@ -263,8 +297,8 @@ pub async fn connect_via_proxy(
                     })?;
                 http_connect_handshake(
                     &mut tls_stream,
-                    proxy.username.trim(),
-                    proxy_password,
+                    effective_user.as_str(),
+                    effective_pass.as_str(),
                     target_host,
                     target_port,
                 )

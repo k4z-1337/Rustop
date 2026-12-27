@@ -3,7 +3,7 @@
 ; Start Menu & Desktop shortcuts, optional .rdp file association, PATH integration, and clean Uninstaller.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.6"
+  #define AppVersion "0.1.7"
 #endif
 
 #define AppName "Rustop"
@@ -52,8 +52,8 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Comment: "Fast Remote Desktop Connection"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon; Comment: "Fast Remote Desktop Connection"
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Comment: "Fast Remote Desktop Connection"; AppUserModelID: "Rustop.RemoteDesktop"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon; Comment: "Fast Remote Desktop Connection"; AppUserModelID: "Rustop.RemoteDesktop"
 
 [Registry]
 ; Optional .rdp file association (uses HKA so it works both per-user and all-users cleanly!)

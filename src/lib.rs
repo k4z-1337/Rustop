@@ -2,6 +2,7 @@ pub mod assets;
 pub mod certs;
 pub mod cli;
 pub mod credentials;
+pub mod jumplist;
 pub mod keymap;
 pub mod privacy;
 pub mod profile;

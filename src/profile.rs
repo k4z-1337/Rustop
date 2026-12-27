@@ -795,7 +795,46 @@ impl ProxySettings {
         self.kind != ProxyKind::None && !self.host.trim().is_empty()
     }
 
-    /// Resolves `(host, port)` cleanly for IPv4, bracketed IPv6, and hostnames.
+    /// If the user pasted a full proxy string directly into `host` (e.g.
+    /// `host:port:user:pass`, `user:pass@host:port`, or `socks5://user:pass@host:1080`),
+    /// splits it cleanly into `kind`, `host`, `port`, `username`, and returns any extracted password.
+    pub fn normalize_inline_host(&mut self) -> Option<String> {
+        let raw = self.host.trim().to_owned();
+        if raw.is_empty() {
+            return None;
+        }
+        // Only split when the host clearly contains a scheme, `@`, or provider `host:port:user:pass`
+        // (leave bare IPv6 addresses like `::1` untouched!).
+        let has_scheme = raw.contains("://");
+        let has_at = raw.contains('@');
+        let is_four_part = !raw.starts_with('[') && raw.parse::<std::net::Ipv6Addr>().is_err() && {
+            let parts: Vec<&str> = raw.splitn(4, ':').collect();
+            parts.len() == 4
+                && !parts[0].trim().is_empty()
+                && parts[1].trim().parse::<u16>().is_ok()
+        };
+
+        if !(has_scheme || has_at || is_four_part) {
+            return None;
+        }
+
+        let parsed = crate::proxy::parse_proxy_uri(&raw)?;
+        if let Some(k) = parsed.kind {
+            self.kind = k;
+        }
+        self.host = parsed.host;
+        if let Some(p) = parsed.port {
+            self.port = p;
+        }
+        if let Some(u) = parsed.username
+            && !u.is_empty()
+        {
+            self.username = u;
+        }
+        parsed.password
+    }
+
+    /// Resolves `(host, port)` cleanly for IPv4, bracketed IPv6, hostnames, and inline proxy URIs.
     pub fn resolved_host_port(&self) -> (String, u16) {
         let raw = self.host.trim();
         let fallback_port = if self.port == 0 {
@@ -805,6 +844,16 @@ impl ProxySettings {
         };
         if raw.is_empty() {
             return (String::new(), fallback_port);
+        }
+        // Handle legacy/inline URIs like `host:port:user:pass`, `user:pass@host:port`, or `http://...`
+        let mut copy = self.clone();
+        if copy.normalize_inline_host().is_some() || copy.host != self.host {
+            let p = if copy.port == 0 {
+                fallback_port
+            } else {
+                copy.port
+            };
+            return (copy.host, p);
         }
         if let Some(rest) = raw.strip_prefix('[')
             && let Some((host, after)) = rest.split_once(']')
@@ -829,7 +878,7 @@ impl ProxySettings {
         let (h, p) = self.resolved_host_port();
         if h.is_empty() {
             String::new()
-        } else if h.contains(':') {
+        } else if h.parse::<std::net::Ipv6Addr>().is_ok() {
             format!("[{h}]:{p}")
         } else {
             format!("{h}:{p}")
@@ -1050,11 +1099,22 @@ impl ProfileStore {
             .map(|idx| self.profiles.remove(idx))
     }
 
+    /// Finds a saved profile by exact UUID, profile name, or host address.
     pub fn find_by_name_or_host(&self, query: &str) -> Option<&ConnectionProfile> {
         let q = query.trim();
-        self.profiles
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(q) || p.general.computer.eq_ignore_ascii_case(q))
+        if q.is_empty() {
+            return None;
+        }
+        if let Ok(uid) = Uuid::parse_str(q)
+            && let Some(found) = self.profiles.iter().find(|p| p.id == uid)
+        {
+            return Some(found);
+        }
+        self.profiles.iter().find(|p| {
+            p.name.eq_ignore_ascii_case(q)
+                || p.general.computer.eq_ignore_ascii_case(q)
+                || p.general.display_address().eq_ignore_ascii_case(q)
+        })
     }
 
     /// Finds an existing profile matching a normalized `(host, port)` endpoint.
@@ -1294,5 +1354,58 @@ mod tests {
         assert!(store.recent_computers.is_empty());
         assert!(store.protect_from_capture);
         assert!(store.mask_addresses);
+    }
+
+    #[test]
+    fn proxy_settings_auto_normalizes_inline_credentials_and_hides_password_from_display() {
+        let mut px = ProxySettings {
+            kind: ProxyKind::Http,
+            host: "global.rotgb.example.live:10000:USER513630-zone-custom-session-12345:secret99"
+                .into(),
+            port: 8080,
+            username: String::new(),
+            accept_invalid_cert: false,
+        };
+        assert_eq!(px.display_endpoint(), "global.rotgb.example.live:10000");
+
+        let pw = px.normalize_inline_host();
+        assert_eq!(px.host, "global.rotgb.example.live");
+        assert_eq!(px.port, 10000);
+        assert_eq!(px.username, "USER513630-zone-custom-session-12345");
+        assert_eq!(pw.as_deref(), Some("secret99"));
+        assert_eq!(px.display_endpoint(), "global.rotgb.example.live:10000");
+
+        let mut px2 = ProxySettings {
+            kind: ProxyKind::Socks5,
+            host: "alice:pw%401@proxy.lab:1081".into(),
+            port: 1080,
+            username: String::new(),
+            accept_invalid_cert: false,
+        };
+        assert_eq!(px2.normalize_inline_host().as_deref(), Some("pw@1"));
+        assert_eq!(px2.host, "proxy.lab");
+        assert_eq!(px2.port, 1081);
+        assert_eq!(px2.username, "alice");
+    }
+
+    #[test]
+    fn find_by_name_or_host_matches_profile_uuid() {
+        let mut store = ProfileStore::default();
+        let mut p = ConnectionProfile {
+            name: "Jump Box".into(),
+            ..Default::default()
+        };
+        p.general.computer = "10.9.8.7".into();
+        let id = p.id;
+        store.upsert_profile(p);
+
+        assert_eq!(
+            store.find_by_name_or_host(&id.to_string()).map(|x| x.id),
+            Some(id)
+        );
+        assert_eq!(
+            store.find_by_name_or_host("jump box").map(|x| x.id),
+            Some(id)
+        );
     }
 }

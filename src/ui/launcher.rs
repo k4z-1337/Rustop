@@ -318,13 +318,23 @@ impl LauncherState {
         let mut enter_pressed = false;
 
         ui.add_space(6.0);
+        let panel_w = ui.available_width().max(260.0);
+        let val_col_w = (panel_w - 96.0).max(160.0);
         egui::Grid::new("rustop_compact_grid")
             .num_columns(2)
             .spacing([14.0, 12.0])
             .min_col_width(82.0)
+            .max_col_width(val_col_w)
             .show(ui, |ui| {
                 ui.label("Computer:");
-                enter_pressed = self.render_computer_combobox(ui, store, actions);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(val_col_w, 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(val_col_w);
+                        enter_pressed = self.render_computer_combobox(ui, store, actions);
+                    },
+                );
                 ui.end_row();
 
                 ui.label("User name:");
@@ -341,16 +351,35 @@ impl LauncherState {
                         self.draft.general.username.trim()
                     )
                 };
-                ui.horizontal(|ui| {
-                    ui.label(user_display);
-                    if self.password_loaded_from_keyring {
-                        ui.label(
-                            RichText::new("(credentials saved)")
-                                .small()
-                                .color(Color32::from_rgb(40, 135, 75)),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(val_col_w, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(val_col_w);
+                        let saved_badge_w = if self.password_loaded_from_keyring {
+                            116.0
+                        } else {
+                            0.0
+                        };
+                        let max_user_w = (val_col_w - saved_badge_w).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(max_user_w, 20.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(max_user_w);
+                                ui.add(egui::Label::new(&user_display).truncate())
+                                    .on_hover_text(&user_display);
+                            },
                         );
-                    }
-                });
+                        if self.password_loaded_from_keyring {
+                            ui.label(
+                                RichText::new("(credentials saved)")
+                                    .small()
+                                    .color(Color32::from_rgb(40, 135, 75)),
+                            );
+                        }
+                    },
+                );
                 ui.end_row();
 
                 if self.draft.advanced.proxy.is_enabled() {
@@ -360,13 +389,25 @@ impl LauncherState {
                     } else {
                         self.draft.advanced.proxy.display_endpoint()
                     };
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  •  {proxy_ep}",
-                            self.draft.advanced.proxy.kind.short_label()
-                        ))
-                        .color(Color32::from_rgb(90, 175, 250))
-                        .size(12.0),
+                    let proxy_text = format!(
+                        "{}  •  {proxy_ep}",
+                        self.draft.advanced.proxy.kind.short_label()
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(val_col_w, 20.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(val_col_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&proxy_text)
+                                        .color(Color32::from_rgb(90, 175, 250))
+                                        .size(12.0),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&proxy_text);
+                        },
                     );
                     ui.end_row();
                 }
@@ -377,31 +418,51 @@ impl LauncherState {
         } else {
             12.0
         });
-        if let Some((ok, msg)) = &self.status_banner {
-            let col = if *ok {
-                Color32::from_rgb(30, 135, 70)
-            } else {
-                Color32::from_rgb(195, 45, 45)
-            };
-            ui.label(RichText::new(msg).color(col).size(12.0));
-        } else if self.draft.general.computer.trim().is_empty() {
-            ui.label(
-                RichText::new(
-                    "The computer name field is blank. Enter a remote computer name or choose a saved profile.",
-                )
-                .size(12.0),
-            );
-        } else if self.password_loaded_from_keyring && !self.draft.general.always_prompt_credentials
-        {
-            ui.label(
-                RichText::new("Your saved credentials will be used to connect to this computer.")
-                    .size(12.0),
-            );
-        } else {
-            ui.label(
-                RichText::new("You will be asked for credentials when you connect.").size(12.0),
-            );
-        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(panel_w, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.set_max_width(panel_w);
+                if let Some((ok, msg)) = &self.status_banner {
+                    let col = if *ok {
+                        Color32::from_rgb(30, 135, 70)
+                    } else {
+                        Color32::from_rgb(195, 45, 45)
+                    };
+                    ui.add(egui::Label::new(RichText::new(msg).color(col).size(12.0)).wrap());
+                } else if self.draft.general.computer.trim().is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "The computer name field is blank. Enter a remote computer name or choose a saved profile.",
+                            )
+                            .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                } else if self.password_loaded_from_keyring
+                    && !self.draft.general.always_prompt_credentials
+                {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Your saved credentials will be used to connect to this computer.",
+                            )
+                            .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("You will be asked for credentials when you connect.")
+                                .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                }
+            },
+        );
 
         enter_pressed
     }
@@ -1593,15 +1654,17 @@ impl LauncherState {
             });
 
                 ui.add_space(8.0);
+                let grid_val_w = (ui.available_width() - 98.0).max(160.0);
                 egui::Grid::new("proxy_settings_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .min_col_width(86.0)
+                    .max_col_width(grid_val_w)
                     .show(ui, |ui| {
                         ui.label("Proxy type:");
                         let prev_kind = self.draft.advanced.proxy.kind;
                         egui::ComboBox::from_id_salt("proxy_kind_combo")
-                            .width(220.0)
+                            .width(220.0_f32.min(grid_val_w))
                             .selected_text(self.draft.advanced.proxy.kind.label())
                             .show_ui(ui, |ui| {
                                 for &k in ProxyKind::ALL {
@@ -1629,20 +1692,57 @@ impl LauncherState {
                             ui.label("Proxy server:");
                         });
                         ui.add_enabled_ui(enabled, |ui| {
-                            ui.horizontal(|ui| {
-                                let host_w = (ui.available_width() - 96.0).max(140.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.draft.advanced.proxy.host)
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(grid_val_w, 22.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(grid_val_w);
+                                    let host_w = (grid_val_w - 94.0).max(120.0);
+                                    let host_resp = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.draft.advanced.proxy.host,
+                                        )
                                         .password(store.mask_addresses)
-                                        .hint_text("127.0.0.1 or proxy.example.com")
+                                        .hint_text("host, host:port, or host:port:user:pass")
                                         .desired_width(host_w),
-                                );
-                                ui.label("Port:");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.draft.advanced.proxy.port)
-                                        .range(1..=65535),
-                                );
-                            });
+                                    );
+                                    // Auto-split if the user pastes `host:port:user:pass`, `user:pass@host:port`,
+                                    // or `socks5://user:pass@host:1080` straight into the Proxy server box!
+                                    if host_resp.changed() {
+                                        let before_host = self.draft.advanced.proxy.host.clone();
+                                        let extracted_pw =
+                                            self.draft.advanced.proxy.normalize_inline_host();
+                                        if let Some(pw) = extracted_pw {
+                                            self.proxy_password_input = pw;
+                                        }
+                                        if self.draft.advanced.proxy.host != before_host {
+                                            self.proxy_test_status = Some((
+                                                true,
+                                                format!(
+                                                    "Auto-parsed {} proxy ({}).",
+                                                    self.draft.advanced.proxy.kind.short_label(),
+                                                    if store.mask_addresses {
+                                                        mask_host(
+                                                            &self
+                                                                .draft
+                                                                .advanced
+                                                                .proxy
+                                                                .display_endpoint(),
+                                                        )
+                                                    } else {
+                                                        self.draft.advanced.proxy.display_endpoint()
+                                                    }
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    ui.label("Port:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.draft.advanced.proxy.port)
+                                            .range(1..=65535),
+                                    );
+                                },
+                            );
                         });
                         ui.end_row();
 
@@ -1659,7 +1759,7 @@ impl LauncherState {
                                 egui::TextEdit::singleline(&mut self.draft.advanced.proxy.username)
                                     .password(store.mask_addresses)
                                     .hint_text("Optional")
-                                    .desired_width(f32::INFINITY),
+                                    .desired_width(grid_val_w),
                             );
                         });
                         ui.end_row();
@@ -1669,10 +1769,16 @@ impl LauncherState {
                                 ui.label("Password:");
                             });
                             ui.add_enabled_ui(enabled, |ui| {
-                                ui.horizontal(|ui| {
-                                    let pw_w = (ui.available_width() - 52.0).max(140.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.proxy_password_input)
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(grid_val_w, 22.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(grid_val_w);
+                                        let pw_w = (grid_val_w - 52.0).max(120.0);
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.proxy_password_input,
+                                            )
                                             .password(!self.proxy_show_password)
                                             .hint_text(if self.proxy_password_loaded_from_keyring {
                                                 "Saved in OS Keyring"
@@ -1680,16 +1786,17 @@ impl LauncherState {
                                                 "Optional (stored in OS Keyring)"
                                             })
                                             .desired_width(pw_w),
-                                    );
-                                    let eye = if self.proxy_show_password {
-                                        "Hide"
-                                    } else {
-                                        "Show"
-                                    };
-                                    if ui.button(eye).clicked() {
-                                        self.proxy_show_password = !self.proxy_show_password;
-                                    }
-                                });
+                                        );
+                                        let eye = if self.proxy_show_password {
+                                            "Hide"
+                                        } else {
+                                            "Show"
+                                        };
+                                        if ui.button(eye).clicked() {
+                                            self.proxy_show_password = !self.proxy_show_password;
+                                        }
+                                    },
+                                );
                             });
                             ui.end_row();
                         }
@@ -1728,7 +1835,7 @@ impl LauncherState {
                     } else {
                         Color32::from_rgb(220, 70, 70)
                     };
-                    ui.label(RichText::new(text).color(col).small());
+                    ui.add(egui::Label::new(RichText::new(text).color(col).small()).wrap());
                 }
 
                 ui.add_space(6.0);
