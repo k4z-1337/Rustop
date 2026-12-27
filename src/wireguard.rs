@@ -895,7 +895,7 @@ pub async fn probe_wireguard_tunnel(
 /// Bridges one local loopback TCP socket (`IronRDP`) bidirectionally over a live userspace
 /// WireGuard + `smoltcp` TCP tunnel to `(target_host, target_port)`.
 async fn bridge_tcp_over_wireguard(
-    mut local_stream: TcpStream,
+    local_stream: &mut TcpStream,
     wg: WireGuardSettings,
     secrets: WireGuardSecrets,
     target_host: String,
@@ -1142,7 +1142,7 @@ impl LocalWireGuardTunnel {
                         break;
                     }
                     accepted = listener.accept() => {
-                        let Ok((local_stream, _peer)) = accepted else {
+                        let Ok((mut local_stream, _peer)) = accepted else {
                             break;
                         };
                         let _ = local_stream.set_nodelay(true);
@@ -1155,7 +1155,7 @@ impl LocalWireGuardTunnel {
 
                         tokio::spawn(async move {
                             if let Err(err) = bridge_tcp_over_wireguard(
-                                local_stream,
+                                &mut local_stream,
                                 wg_clone,
                                 sec_clone,
                                 th,
@@ -1167,10 +1167,13 @@ impl LocalWireGuardTunnel {
                             {
                                 let msg = format!("{err:#}");
                                 warn!(error = %msg, "WireGuard tunnel bridge error");
+                                // Populate error slot BEFORE closing `local_stream` so IronRDP
+                                // always sees the exact WireGuard error instead of bare EOF!
                                 if let Ok(mut g) = err_out.lock() {
                                     *g = Some(msg);
                                 }
                             }
+                            let _ = local_stream.shutdown().await;
                         });
                     }
                 }

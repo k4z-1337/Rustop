@@ -671,8 +671,12 @@ impl ActiveSession {
             bail!("Computer address cannot be empty");
         }
 
-        // Start a per-session userspace WireGuard tunnel when WireGuard is enabled on this profile
-        let timeout = Duration::from_secs(profile.advanced.connection_timeout_secs.clamp(5, 300));
+        // Start a per-session userspace WireGuard tunnel when WireGuard is enabled on this profile.
+        // Keep the WireGuard handshake/connect timeout strictly shorter than IronRDP's X.224 timeout
+        // so unreachable peers or bad keys always surface a crisp WireGuard error rather than a
+        // generic X.224 negotiation timeout.
+        let rdp_timeout_secs = profile.advanced.connection_timeout_secs.clamp(5, 300);
+        let wg_timeout = Duration::from_secs(rdp_timeout_secs.saturating_sub(2).clamp(2, 12));
         let wg_tunnel = if profile.advanced.wireguard.is_active() {
             Some(LocalWireGuardTunnel::start(
                 rt_handle,
@@ -680,7 +684,7 @@ impl ActiveSession {
                 creds.wireguard_secrets.clone(),
                 target_host.clone(),
                 target_port,
-                timeout,
+                wg_timeout,
             )?)
         } else {
             None
