@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use tracing::{debug, error, info};
 use uuid::Uuid;
 
 use crate::certs::{CertificateInfo, TrustedCertStore};
-use crate::keymap::HeldModifiers;
+use crate::keymap::{HeldModifiers, text_to_rdp_keystrokes};
 use crate::profile::{
     AudioPlaybackSetting, AudioQualitySetting, ConnectionProfile, ConnectionSpeed,
     DriveRedirectMode, GatewayMode, ProfileStore, RemoteGuardSetting, ScalingMode, ServerAuthLevel,
@@ -151,6 +152,11 @@ pub struct SessionTelemetry {
 /// Shared state updated by the background RDP task and read by the GUI renderer.
 pub struct SessionSharedState {
     pub state: SessionState,
+    /// True once this session reached `SessionState::Connected` at least once.
+    pub was_connected: bool,
+    /// True when the session terminated unexpectedly (network drop / WireGuard failure)
+    /// rather than a clean user logoff or explicit disconnect.
+    pub unexpected_disconnect: bool,
     pub width: u16,
     pub height: u16,
     /// Tightly packed RGBA8 (`width * height * 4` bytes) ready for GPU texture upload.
@@ -168,6 +174,8 @@ impl SessionSharedState {
         let len = usize::from(width) * usize::from(height) * 4;
         Self {
             state: SessionState::Connecting,
+            was_connected: false,
+            unexpected_disconnect: false,
             width,
             height,
             rgba: vec![0u8; len],
@@ -646,6 +654,17 @@ pub struct ActiveSession {
     pub texture: Option<egui::TextureHandle>,
     pub last_pointer_gen: u64,
     pub cached_cursor_state: CachedCursorState,
+    /// True once the user explicitly clicked Disconnect/Close on this session.
+    pub user_disconnected: bool,
+    /// Number of session-level auto-reconnect attempts made after an unexpected drop.
+    pub auto_reconnect_attempt: u32,
+    /// Next scheduled instant for session-level WireGuard-aware auto-reconnect.
+    pub auto_reconnect_next_at: Option<Instant>,
+    /// True if the user clicked Cancel during an auto-reconnect countdown.
+    pub auto_reconnect_cancelled: bool,
+    /// Cancellation and live-status flags for asynchronous "Paste as Keystrokes" jobs.
+    typing_cancel: Arc<AtomicBool>,
+    typing_active: Arc<AtomicBool>,
     _wg_tunnel: Option<LocalWireGuardTunnel>,
     #[cfg(windows)]
     _win_clipboard: Option<ironrdp_cliprdr_native::WinClipboard>,
@@ -819,6 +838,8 @@ impl ActiveSession {
                     RdpOutputEvent::Connected => {
                         let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
                         st.state = SessionState::Connected;
+                        st.was_connected = true;
+                        st.unexpected_disconnect = false;
                         st.pending_reconnect = None;
                         st.push_log("RDP session connected");
                         info!("RDP session connected");
@@ -915,6 +936,8 @@ impl ActiveSession {
                     RdpOutputEvent::AutoReconnected => {
                         let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
                         st.state = SessionState::Connected;
+                        st.was_connected = true;
+                        st.unexpected_disconnect = false;
                         st.push_log("Auto-reconnect succeeded");
                     }
                     RdpOutputEvent::LogonError(info) => {
@@ -931,6 +954,7 @@ impl ActiveSession {
                         };
                         error!(%msg, "RDP connection failure");
                         let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
+                        st.unexpected_disconnect = true;
                         st.state = SessionState::Failed(msg.clone());
                         st.push_log(format!("Connection failed: {msg}"));
                     }
@@ -939,6 +963,7 @@ impl ActiveSession {
                         match res {
                             Ok(reason) => {
                                 let msg = format!("{reason}");
+                                st.unexpected_disconnect = false;
                                 st.state = SessionState::Disconnected(msg.clone());
                                 st.push_log(format!("Session ended: {msg}"));
                             }
@@ -950,6 +975,7 @@ impl ActiveSession {
                                     Some(we) => format!("WireGuard error: {we}"),
                                     None => err.report().to_string(),
                                 };
+                                st.unexpected_disconnect = true;
                                 if !matches!(st.state, SessionState::Failed(_)) {
                                     st.state = SessionState::Disconnected(msg.clone());
                                 }
@@ -1022,6 +1048,12 @@ impl ActiveSession {
             texture: None,
             last_pointer_gen: 0,
             cached_cursor_state: CachedCursorState::Default,
+            user_disconnected: false,
+            auto_reconnect_attempt: 0,
+            auto_reconnect_next_at: None,
+            auto_reconnect_cancelled: false,
+            typing_cancel: Arc::new(AtomicBool::new(false)),
+            typing_active: Arc::new(AtomicBool::new(false)),
             _wg_tunnel: wg_tunnel,
             #[cfg(windows)]
             _win_clipboard: win_clipboard,
@@ -1153,6 +1185,9 @@ impl ActiveSession {
 
     /// Requests a graceful RDP disconnect.
     pub fn disconnect(&mut self) {
+        self.user_disconnected = true;
+        self.auto_reconnect_next_at = None;
+        self.cancel_typing();
         self.release_all_input();
         self.input_sender.request_graceful_close();
         if let Ok(mut st) = self.shared.lock() {
@@ -1162,6 +1197,203 @@ impl ActiveSession {
             if st.state.is_live() {
                 st.state = SessionState::Disconnected("Closed by user".to_owned());
             }
+        }
+    }
+
+    /// Cancels any active asynchronous "Paste as Keystrokes" typing job.
+    pub fn cancel_typing(&self) {
+        self.typing_cancel.store(true, Ordering::SeqCst);
+        self.typing_active.store(false, Ordering::SeqCst);
+    }
+
+    /// Returns `true` while a "Paste as Keystrokes" job is actively typing into the remote session.
+    pub fn is_typing(&self) -> bool {
+        self.typing_active.load(Ordering::Relaxed)
+    }
+
+    /// Types arbitrary text into the remote desktop as paced hardware PC/AT scancodes & Unicode
+    /// keystrokes ("Paste as Keystrokes"). Works on Windows lock screens, UAC prompts, and
+    /// servers where RDP clipboard redirection is disabled.
+    pub fn type_text_as_keystrokes(
+        &mut self,
+        rt_handle: &tokio::runtime::Handle,
+        text: &str,
+    ) -> usize {
+        self.cancel_typing();
+        let sequences = text_to_rdp_keystrokes(text, 4096);
+        let char_count = sequences.len();
+        if char_count == 0 {
+            return 0;
+        }
+
+        // Release any local modifier keys (such as Ctrl+Alt from Ctrl+Alt+V) before typing
+        self.release_all_input();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        self.typing_cancel = Arc::clone(&cancel);
+        self.typing_active = Arc::clone(&active);
+
+        let sender = self.input_sender.clone();
+        if let Ok(mut st) = self.shared.lock() {
+            st.push_log(format!("Typing {char_count} character(s) as keystrokes"));
+        }
+
+        rt_handle.spawn(async move {
+            // Brief settle pause so remote modifier releases are processed cleanly
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let mut db = Database::new();
+            'outer: for seq in sequences {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let fast_path = db.apply(seq);
+                if !fast_path.is_empty() {
+                    let mut pending = RdpInputEvent::FastPath(fast_path);
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break 'outer;
+                        }
+                        match sender.try_send(pending) {
+                            Ok(()) => break,
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(ev)) => {
+                                pending = ev;
+                                tokio::time::sleep(Duration::from_millis(6)).await;
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            }
+            let release = db.release_all();
+            if !release.is_empty() {
+                let _ = sender.try_send(RdpInputEvent::FastPath(release));
+            }
+            active.store(false, Ordering::SeqCst);
+        });
+
+        char_count
+    }
+
+    /// Copies the live remote desktop framebuffer straight to the local OS clipboard as an image.
+    pub fn copy_screenshot_to_clipboard(&self) -> Result<(u16, u16)> {
+        let (w, h, rgba) = {
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if st.width == 0 || st.height == 0 || st.rgba.is_empty() {
+                bail!("no frame available yet to copy");
+            }
+            (st.width, st.height, st.rgba.clone())
+        };
+        let mut clipboard = arboard::Clipboard::new().context("failed to open system clipboard")?;
+        clipboard
+            .set_image(arboard::ImageData {
+                width: usize::from(w),
+                height: usize::from(h),
+                bytes: std::borrow::Cow::Owned(rgba),
+            })
+            .context("failed to copy screenshot image to clipboard")?;
+        Ok((w, h))
+    }
+
+    /// Transfers local files dropped onto the live RDP canvas into the remote session:
+    /// - On Windows with clipboard redirection enabled: stages native `CF_HDROP` so MS-RDPECLIP
+    ///   advertises the files immediately and triggers `Ctrl+V` after a short sync delay.
+    /// - Fallback (macOS/Linux or clipboard disabled): copies dropped files into the first
+    ///   configured Shared Folder (`\\tsclient\<name>`).
+    pub fn transfer_dropped_files(
+        &mut self,
+        rt_handle: &tokio::runtime::Handle,
+        paths: &[PathBuf],
+    ) -> Result<String> {
+        let valid_paths: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+        if valid_paths.is_empty() {
+            bail!("No readable local files found in drop.");
+        }
+        let count = valid_paths.len();
+
+        #[cfg(windows)]
+        if self.clipboard_enabled {
+            stage_windows_cf_hdrop(&valid_paths)?;
+            self.release_all_input();
+            let sender = self.input_sender.clone();
+            rt_handle.spawn(async move {
+                // Allow MS-RDPECLIP FormatList/FormatListResponse to synchronize with the remote host
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                let mut db = Database::new();
+                let ops = [
+                    Operation::KeyPressed(crate::keymap::SCANCODE_LCTRL),
+                    Operation::KeyPressed(crate::keymap::SCANCODE_V),
+                    Operation::KeyReleased(crate::keymap::SCANCODE_V),
+                    Operation::KeyReleased(crate::keymap::SCANCODE_LCTRL),
+                ];
+                let fp = db.apply(ops);
+                if !fp.is_empty() {
+                    let _ = sender.try_send(RdpInputEvent::FastPath(fp));
+                }
+            });
+            let msg = if count == 1 {
+                let name = valid_paths[0]
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file");
+                format!("Sending '{name}' to remote desktop (Ctrl+V)")
+            } else {
+                format!("Sending {count} file(s) to remote desktop (Ctrl+V)")
+            };
+            if let Ok(mut st) = self.shared.lock() {
+                st.push_log(msg.clone());
+            }
+            return Ok(msg);
+        }
+
+        // Cross-platform fallback: copy into first configured shared folder (\\tsclient\<share>)
+        let _ = rt_handle;
+        if let Some(folder) = self
+            .profile
+            .local_resources
+            .shared_folders
+            .iter()
+            .find(|f| f.path.is_dir())
+        {
+            let mut copied = 0usize;
+            for src in &valid_paths {
+                let Some(fname) = src.file_name() else {
+                    continue;
+                };
+                let dst = folder.path.join(fname);
+                if src.is_file() {
+                    std::fs::copy(src, &dst).with_context(|| {
+                        format!("failed to copy {} into shared folder", src.display())
+                    })?;
+                    copied += 1;
+                } else if src.is_dir() {
+                    copy_dir_recursive(src, &dst)?;
+                    copied += 1;
+                }
+            }
+            let share_name = if folder.name.trim().is_empty() {
+                "Share1"
+            } else {
+                folder.name.trim()
+            };
+            let msg = format!("Copied {copied} item(s) to \\\\tsclient\\{share_name}");
+            if let Ok(mut st) = self.shared.lock() {
+                st.push_log(msg.clone());
+            }
+            return Ok(msg);
+        }
+
+        if cfg!(windows) {
+            bail!(
+                "Enable Clipboard redirection (or configure a Shared Folder) in Local Resources to drag-and-drop files."
+            );
+        } else {
+            bail!(
+                "Configure a Shared Folder in Options → Local Resources to drag-and-drop files on this OS."
+            );
         }
     }
 
@@ -1325,9 +1557,142 @@ fn attach_windows_rdpdr(
     ))
 }
 
+/// Builds a Win32 `CF_HDROP` memory block (`DROPFILES` header + UTF-16LE NUL-separated paths +
+/// double-NUL terminator) so `ironrdp-cliprdr-native::WinClipboard` advertises dropped files
+/// over MS-RDPECLIP immediately.
+pub fn build_cf_hdrop_bytes(paths: &[PathBuf]) -> Result<Vec<u8>> {
+    if paths.is_empty() {
+        bail!("cannot build CF_HDROP with zero paths");
+    }
+    let mut wide_units: Vec<u16> = Vec::new();
+    for path in paths {
+        let raw = path.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        if clean.is_empty() {
+            continue;
+        }
+        wide_units.extend(clean.encode_utf16());
+        wide_units.push(0);
+    }
+    if wide_units.is_empty() {
+        bail!("cannot build CF_HDROP with empty paths");
+    }
+    wide_units.push(0); // final double-NUL terminator
+
+    // DROPFILES (20 bytes): pFiles=20, pt=(0,0), fNC=0, fWide=1
+    let mut bytes = Vec::with_capacity(20 + wide_units.len() * 2);
+    bytes.extend_from_slice(&20u32.to_le_bytes());
+    bytes.extend_from_slice(&0i32.to_le_bytes());
+    bytes.extend_from_slice(&0i32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    for unit in wide_units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn stage_windows_cf_hdrop(paths: &[PathBuf]) -> Result<()> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    const CF_HDROP: u32 = 15;
+    let payload = build_cf_hdrop_bytes(paths)?;
+
+    // Retry opening clipboard briefly in case another app has it open transiently
+    let mut opened = false;
+    for _ in 0..6 {
+        // SAFETY: Win32 clipboard API called with None (current task owns clipboard).
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if !opened {
+        bail!("Windows clipboard is busy — could not stage dropped files.");
+    }
+
+    let result: Result<()> = (|| {
+        // SAFETY: Clipboard is open by this thread.
+        unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
+
+        let hmem: HGLOBAL = unsafe { GlobalAlloc(GMEM_MOVEABLE, payload.len()) }
+            .context("GlobalAlloc for CF_HDROP failed")?;
+        let ptr = unsafe { GlobalLock(hmem) } as *mut u8;
+        if ptr.is_null() {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+            bail!("GlobalLock returned null");
+        }
+        // SAFETY: `hmem` was allocated with `payload.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+            let _ = GlobalUnlock(hmem);
+        }
+
+        if let Err(err) = unsafe { SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0))) } {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+            return Err(anyhow::anyhow!("SetClipboardData(CF_HDROP) failed: {err}"));
+        }
+        Ok(())
+    })();
+
+    // SAFETY: Always close clipboard before returning.
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)
+        .with_context(|| format!("failed to create directory {}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .with_context(|| format!("failed to read directory {}", src.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_valid_cf_hdrop_utf16le_payload() {
+        let paths = vec![
+            PathBuf::from(r"\\?\C:\Users\test\report.pdf"),
+            PathBuf::from(r"C:\Temp\notes.txt"),
+        ];
+        let raw = build_cf_hdrop_bytes(&paths).expect("CF_HDROP bytes");
+        assert!(raw.len() > 20);
+        // Header: pFiles=20, pt=(0,0), fNC=0, fWide=1
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(raw[16..20].try_into().unwrap()), 1);
+
+        // Decode UTF-16LE body and confirm verbatim prefix was stripped + double-NUL terminated
+        let u16s: Vec<u16> = raw[20..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(u16s[u16s.len() - 2..], [0, 0]);
+        let joined = String::from_utf16(&u16s[..u16s.len() - 2]).unwrap();
+        let parts: Vec<&str> = joined.split('\0').collect();
+        assert_eq!(
+            parts,
+            vec![r"C:\Users\test\report.pdf", r"C:\Temp\notes.txt"]
+        );
+    }
 
     #[test]
     fn split_wheel_units_chunks_wire_safely() {

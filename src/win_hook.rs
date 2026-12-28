@@ -37,8 +37,9 @@ mod platform {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4, VK_INSERT, VK_LWIN,
-        VK_MENU, VK_P, VK_RETURN, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_V, VK_X,
+        GetAsyncKeyState, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4, VK_INSERT, VK_K, VK_L,
+        VK_LWIN, VK_MENU, VK_P, VK_RETURN, VK_RWIN, VK_S, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
+        VK_V, VK_X,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -139,9 +140,20 @@ mod platform {
         let alt = is_vk_down(VK_MENU.0) || (kb.flags.0 & LLKHF_ALTDOWN.0) != 0;
         let win_held = HOOK_WIN_HELD.load(Ordering::Relaxed);
 
-        // Always keep Ctrl+Alt+Enter (fullscreen toggle), Ctrl+Alt+P (capture shield toggle),
-        // and Ctrl+Alt+Del local!
-        if ctrl && alt && (vk == VK_RETURN.0 || vk == VK_P.0 || vk == VK_DELETE.0) {
+        // Always keep Rustop local hotkeys local:
+        // Ctrl+Alt+Enter (fullscreen), Ctrl+Alt+P (capture shield), Ctrl+Alt+S (copy screenshot),
+        // Ctrl+Alt+K (quick-switch palette), Ctrl+Alt+V (paste as keystrokes), Ctrl+Alt+L (lock),
+        // and Ctrl+Alt+Del (OS CAD).
+        if ctrl
+            && alt
+            && (vk == VK_RETURN.0
+                || vk == VK_P.0
+                || vk == VK_S.0
+                || vk == VK_K.0
+                || vk == VK_V.0
+                || vk == VK_L.0
+                || vk == VK_DELETE.0)
+        {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 

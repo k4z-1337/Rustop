@@ -900,6 +900,8 @@ pub struct ProfileStore {
     pub protect_from_capture: bool,
     /// Masks IP addresses, hostnames, and usernames in the UI (Streamer Mode).
     pub mask_addresses: bool,
+    /// Optional Application Lock (Windows Hello / Master PIN + Idle Auto-Lock).
+    pub lock: crate::lock::LockSettings,
     pub recent_computers: Vec<String>,
     pub profiles: Vec<ConnectionProfile>,
 }
@@ -912,6 +914,7 @@ impl Default for ProfileStore {
             show_profiles_sidebar: true,
             protect_from_capture: false,
             mask_addresses: false,
+            lock: crate::lock::LockSettings::default(),
             recent_computers: Vec::new(),
             profiles: Vec::new(),
         }

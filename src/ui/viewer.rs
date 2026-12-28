@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -27,8 +28,14 @@ pub enum ViewerAction {
     ToggleMaskAddresses,
     Disconnect,
     Reconnect,
+    CancelAutoReconnect,
     BackToLauncher,
     SaveScreenshot,
+    CopyScreenshot,
+    TypeClipboard,
+    OpenQuickSwitch,
+    LockApp,
+    DropFiles(Vec<PathBuf>),
 }
 
 /// Renders the active RDP session canvas, flat fullscreen title bar, input forwarding, and optional diagnostics drawer.
@@ -40,6 +47,8 @@ pub fn show_session_viewer(
     show_diagnostics: &mut bool,
     protect_from_capture: bool,
     mask_addresses: bool,
+    lock_configured: bool,
+    toast: Option<(bool, &str)>,
     external_modal_open: bool,
     kbd_hook: &SystemKeyboardHook,
 ) -> Vec<ViewerAction> {
@@ -259,6 +268,7 @@ pub fn show_session_viewer(
                     show_diagnostics,
                     protect_from_capture,
                     mask_addresses,
+                    lock_configured,
                     &mut actions,
                 )
             } else {
@@ -359,6 +369,56 @@ pub fn show_session_viewer(
                 );
             }
 
+            // Live Drag-and-Drop File Transfer onto connected RDP sessions
+            if state == SessionState::Connected && !modal_open {
+                let hovered_count = ctx.input(|i| i.raw.hovered_files.len());
+                if hovered_count > 0 {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        ui.make_persistent_id(("rdp_file_drop_overlay", session.id)),
+                    ));
+                    painter.rect_filled(
+                        panel_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(12, 24, 42, 200),
+                    );
+                    painter.rect_stroke(
+                        panel_rect.shrink(14.0),
+                        10.0,
+                        Stroke::new(2.0, Color32::from_rgb(76, 178, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let drop_label = if hovered_count == 1 {
+                        "Drop file to transfer to remote desktop"
+                    } else {
+                        "Drop files to transfer to remote desktop"
+                    };
+                    painter.text(
+                        panel_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        drop_label,
+                        egui::FontId::proportional(17.0),
+                        Color32::WHITE,
+                    );
+                }
+
+                let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .map(|f| f.path().to_path_buf())
+                        .collect()
+                });
+                if !dropped_paths.is_empty() {
+                    if let Some(pos) = ctx.input(|i| i.pointer.latest_pos())
+                        && let Some((rx, ry)) = map_canvas_pos(pos, interact_rect, fb_w, fb_h)
+                    {
+                        session.send_mouse_move(rx, ry);
+                    }
+                    actions.push(ViewerAction::DropFiles(dropped_paths));
+                }
+            }
+
             // Status overlay when Connecting, Authenticating, Reconnecting, Disconnected, or Failed
             if state != SessionState::Connected {
                 let overlay_title = if mask_addresses {
@@ -366,7 +426,37 @@ pub fn show_session_viewer(
                 } else {
                     &session.title
                 };
-                render_status_overlay(ui, panel_rect, overlay_title, &state, &mut actions);
+                let auto_reconnect_info = session.auto_reconnect_next_at.map(|next_at| {
+                    let secs_left = next_at
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                        .saturating_add(1);
+                    (
+                        session.auto_reconnect_attempt.saturating_add(1),
+                        session
+                            .profile
+                            .experience
+                            .auto_reconnect_max_attempts
+                            .max(1),
+                        secs_left,
+                    )
+                });
+                if auto_reconnect_info.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+                render_status_overlay(
+                    ui,
+                    panel_rect,
+                    overlay_title,
+                    &state,
+                    auto_reconnect_info,
+                    &mut actions,
+                );
+            }
+
+            // Non-blocking bottom-right toast pill (Copy Screenshot, Type Clipboard, File Drop, etc.)
+            if let Some((ok, msg)) = toast {
+                render_viewer_toast(ui, panel_rect, ok, msg);
             }
         });
 
@@ -588,6 +678,7 @@ fn render_flat_connection_bar(
     show_diagnostics: &mut bool,
     protect_from_capture: bool,
     mask_addresses: bool,
+    lock_configured: bool,
     actions: &mut Vec<ViewerAction>,
 ) -> bool {
     let ctx = ui.ctx();
@@ -902,6 +993,30 @@ fn render_flat_connection_bar(
                                                 ui.close();
                                             }
                                             ui.separator();
+                                            ui.label(RichText::new("Quick Tools").weak().small());
+                                            if ui.button("Type Clipboard (Ctrl+Alt+V)").clicked() {
+                                                actions.push(ViewerAction::TypeClipboard);
+                                                ui.close();
+                                            }
+                                            if ui.button("Copy Screenshot (Ctrl+Alt+S)").clicked() {
+                                                actions.push(ViewerAction::CopyScreenshot);
+                                                ui.close();
+                                            }
+                                            if ui.button("Save Screenshot (PNG)...").clicked() {
+                                                actions.push(ViewerAction::SaveScreenshot);
+                                                ui.close();
+                                            }
+                                            if ui.button("Quick Switch (Ctrl+Alt+K)").clicked() {
+                                                actions.push(ViewerAction::OpenQuickSwitch);
+                                                ui.close();
+                                            }
+                                            if lock_configured
+                                                && ui.button("Lock Rustop (Ctrl+Alt+L)").clicked()
+                                            {
+                                                actions.push(ViewerAction::LockApp);
+                                                ui.close();
+                                            }
+                                            ui.separator();
                                             ui.label(
                                                 RichText::new("Display Scaling").weak().small(),
                                             );
@@ -943,10 +1058,6 @@ fn render_flat_connection_bar(
                                                 ui.close();
                                             }
                                             ui.separator();
-                                            if ui.button("Save Screenshot (PNG)...").clicked() {
-                                                actions.push(ViewerAction::SaveScreenshot);
-                                                ui.close();
-                                            }
                                             if ui
                                                 .checkbox(show_diagnostics, "Session Diagnostics")
                                                 .clicked()
@@ -1104,10 +1215,11 @@ fn render_status_overlay(
     panel_rect: Rect,
     title: &str,
     state: &SessionState,
+    auto_reconnect_info: Option<(u32, u32, u64)>,
     actions: &mut Vec<ViewerAction>,
 ) {
     egui::Area::new(ui.make_persistent_id("rustop_session_overlay"))
-        .fixed_pos(panel_rect.center() - Vec2::new(200.0, 95.0))
+        .fixed_pos(panel_rect.center() - Vec2::new(205.0, 105.0))
         .order(egui::Order::Middle)
         .show(ui.ctx(), |ui| {
             Frame::new()
@@ -1116,7 +1228,7 @@ fn render_status_overlay(
                 .corner_radius(10.0)
                 .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
-                    ui.set_width(380.0);
+                    ui.set_width(390.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new(title)
@@ -1147,19 +1259,73 @@ fn render_status_overlay(
                                 } else {
                                     Color32::from_rgb(200, 210, 225)
                                 };
-                                ui.label(RichText::new(msg).color(col).size(12.5));
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    if ui.button("Reconnect").clicked() {
-                                        actions.push(ViewerAction::Reconnect);
-                                    }
-                                    if ui.button("Back to Launcher").clicked() {
-                                        actions.push(ViewerAction::BackToLauncher);
-                                    }
-                                });
+                                ui.label(RichText::new(msg).color(col).size(12.0));
+                                if let Some((attempt, max_attempts, secs_left)) =
+                                    auto_reconnect_info
+                                {
+                                    ui.add_space(10.0);
+                                    ui.spinner();
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Reconnecting in {secs_left}s (attempt {attempt}/{max_attempts})..."
+                                        ))
+                                        .color(Color32::from_rgb(120, 195, 255))
+                                        .strong()
+                                        .size(12.5),
+                                    );
+                                    ui.add_space(12.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Reconnect Now").clicked() {
+                                            actions.push(ViewerAction::Reconnect);
+                                        }
+                                        if ui.button("Cancel").clicked() {
+                                            actions.push(ViewerAction::CancelAutoReconnect);
+                                        }
+                                        if ui.button("Launcher").clicked() {
+                                            actions.push(ViewerAction::BackToLauncher);
+                                        }
+                                    });
+                                } else {
+                                    ui.add_space(14.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Reconnect").clicked() {
+                                            actions.push(ViewerAction::Reconnect);
+                                        }
+                                        if ui.button("Back to Launcher").clicked() {
+                                            actions.push(ViewerAction::BackToLauncher);
+                                        }
+                                    });
+                                }
                             }
                             SessionState::Connected => {}
                         }
+                    });
+                });
+        });
+}
+
+fn render_viewer_toast(ui: &egui::Ui, panel_rect: Rect, ok: bool, msg: &str) {
+    let accent = if ok {
+        Color32::from_rgb(72, 215, 138)
+    } else {
+        Color32::from_rgb(240, 108, 108)
+    };
+    egui::Area::new(ui.make_persistent_id("rustop_viewer_toast"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+        .constrain_to(panel_rect)
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(20, 24, 32, 238))
+                .stroke(Stroke::new(1.0, accent))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("●").color(accent).size(10.0));
+                        ui.label(RichText::new(msg).color(Color32::WHITE).size(12.5));
                     });
                 });
         });
@@ -1183,37 +1349,42 @@ fn forward_session_input(
     };
 
     let (modifiers, raw_events) = ctx.input(|i| (i.modifiers, i.events.clone()));
+    let typing_active = session.is_typing();
 
-    // Synchronize modifier keys (Ctrl / Shift / Alt / Win) BEFORE draining OS hook events
-    // so rapid chords (e.g. fast Alt+Tab or Ctrl+V) aren't prematurely released on the same frame.
-    let mod_ops = session
-        .modifiers_held
-        .sync_from_egui(modifiers, forward_win);
-    if !mod_ops.is_empty() {
-        session.send_operations(mod_ops);
-    }
-
-    // Forward OS-hook-captured shortcuts (Alt+Tab, Win / Win+*, Alt+F4, Ctrl+Shift+Esc, Ctrl+C/V/X)
-    for hev in hook_events {
-        let mut ops = Vec::with_capacity(4);
-        if hev.pressed {
-            if hev.ctrl_down && !session.modifiers_held.ctrl {
-                session.modifiers_held.ctrl = true;
-                ops.push(Operation::KeyPressed(SCANCODE_LCTRL));
-            }
-            if hev.shift_down && !session.modifiers_held.shift {
-                session.modifiers_held.shift = true;
-                ops.push(Operation::KeyPressed(SCANCODE_LSHIFT));
-            }
-            if hev.alt_down && !session.modifiers_held.alt {
-                session.modifiers_held.alt = true;
-                ops.push(Operation::KeyPressed(SCANCODE_LALT));
-            }
-            ops.push(Operation::KeyPressed(hev.scancode));
-        } else {
-            ops.push(Operation::KeyReleased(hev.scancode));
+    // Pause local modifier/keyboard forwarding while "Paste as Keystrokes" is typing so
+    // lingering Ctrl+Alt fingers from `Ctrl+Alt+V` never corrupt the typed text!
+    if !typing_active {
+        // Synchronize modifier keys (Ctrl / Shift / Alt / Win) BEFORE draining OS hook events
+        // so rapid chords (e.g. fast Alt+Tab or Ctrl+V) aren't prematurely released on the same frame.
+        let mod_ops = session
+            .modifiers_held
+            .sync_from_egui(modifiers, forward_win);
+        if !mod_ops.is_empty() {
+            session.send_operations(mod_ops);
         }
-        session.send_operations(ops);
+
+        // Forward OS-hook-captured shortcuts (Alt+Tab, Win / Win+*, Alt+F4, Ctrl+Shift+Esc, Ctrl+C/V/X)
+        for hev in hook_events {
+            let mut ops = Vec::with_capacity(4);
+            if hev.pressed {
+                if hev.ctrl_down && !session.modifiers_held.ctrl {
+                    session.modifiers_held.ctrl = true;
+                    ops.push(Operation::KeyPressed(SCANCODE_LCTRL));
+                }
+                if hev.shift_down && !session.modifiers_held.shift {
+                    session.modifiers_held.shift = true;
+                    ops.push(Operation::KeyPressed(SCANCODE_LSHIFT));
+                }
+                if hev.alt_down && !session.modifiers_held.alt {
+                    session.modifiers_held.alt = true;
+                    ops.push(Operation::KeyPressed(SCANCODE_LALT));
+                }
+                ops.push(Operation::KeyPressed(hev.scancode));
+            } else {
+                ops.push(Operation::KeyReleased(hev.scancode));
+            }
+            session.send_operations(ops);
+        }
     }
 
     for ev in raw_events {
@@ -1265,15 +1436,42 @@ fn forward_session_input(
                 modifiers: ev_mods,
                 ..
             } => {
-                // Classic mstsc.exe fullscreen toggle shortcut: Ctrl+Alt+Enter
-                if pressed && ev_mods.ctrl && ev_mods.alt && key == egui::Key::Enter {
-                    actions.push(ViewerAction::ToggleFullscreen);
+                // Pressing Escape during "Paste as Keystrokes" immediately aborts typing
+                if typing_active {
+                    if pressed && key == egui::Key::Escape {
+                        session.cancel_typing();
+                    }
                     continue;
                 }
-                // Screen Capture Protection toggle shortcut: Ctrl+Alt+P
-                if pressed && ev_mods.ctrl && ev_mods.alt && key == egui::Key::P {
-                    actions.push(ViewerAction::ToggleCaptureProtection);
-                    continue;
+                // Local Rustop hotkeys (Ctrl+Alt+<key>)
+                if pressed && ev_mods.ctrl && ev_mods.alt {
+                    match key {
+                        egui::Key::Enter => {
+                            actions.push(ViewerAction::ToggleFullscreen);
+                            continue;
+                        }
+                        egui::Key::P => {
+                            actions.push(ViewerAction::ToggleCaptureProtection);
+                            continue;
+                        }
+                        egui::Key::S => {
+                            actions.push(ViewerAction::CopyScreenshot);
+                            continue;
+                        }
+                        egui::Key::V => {
+                            actions.push(ViewerAction::TypeClipboard);
+                            continue;
+                        }
+                        egui::Key::K => {
+                            actions.push(ViewerAction::OpenQuickSwitch);
+                            continue;
+                        }
+                        egui::Key::L => {
+                            actions.push(ViewerAction::LockApp);
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 let effective = physical_key.unwrap_or(key);
                 if let Some(scancode) = egui_key_to_scancode(effective) {
@@ -1288,12 +1486,12 @@ fn forward_session_input(
             // Cross-platform clipboard shortcut forwarding (handles egui-winit's Event::Copy/Cut/Paste
             // interception on macOS/Linux and as a fallback on Windows so Ctrl+C/V/X and Cmd+C/V/X
             // always reach the remote desktop!).
-            egui::Event::Copy => send_clipboard_shortcut(session, SCANCODE_C),
-            egui::Event::Cut => send_clipboard_shortcut(session, SCANCODE_X),
-            egui::Event::Paste(_) | egui::Event::PasteImage(_) => {
+            egui::Event::Copy if !typing_active => send_clipboard_shortcut(session, SCANCODE_C),
+            egui::Event::Cut if !typing_active => send_clipboard_shortcut(session, SCANCODE_X),
+            egui::Event::Paste(_) | egui::Event::PasteImage(_) if !typing_active => {
                 send_clipboard_shortcut(session, SCANCODE_V);
             }
-            egui::Event::Text(text) => {
+            egui::Event::Text(text) if !typing_active => {
                 // Forward non-ASCII / IME Unicode characters cleanly (ASCII is already sent via scancodes)
                 let unicode_ops: Vec<Operation> = text
                     .chars()

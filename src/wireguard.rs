@@ -444,6 +444,7 @@ struct WgStack {
     has_ipv4: bool,
     has_ipv6: bool,
     start_instant: Instant,
+    last_rx_instant: Instant,
     enc_buf: Vec<u8>,
     dec_buf: Vec<u8>,
 }
@@ -489,6 +490,7 @@ impl WgStack {
             .decapsulate(Some(self.peer_ip), datagram, &mut self.dec_buf)
         {
             TunnResult::WriteToNetwork(resp) => {
+                self.last_rx_instant = Instant::now();
                 self.udp
                     .send(resp)
                     .await
@@ -509,12 +511,30 @@ impl WgStack {
                 }
             }
             TunnResult::WriteToTunnelV4(ip_pkt, _) | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
+                self.last_rx_instant = Instant::now();
                 self.device.rx_queue.push_back(ip_pkt.to_vec());
             }
-            TunnResult::Done => {}
+            TunnResult::Done => {
+                self.last_rx_instant = Instant::now();
+            }
             TunnResult::Err(err) => {
                 trace!(?err, "Ignored stray/invalid WireGuard UDP packet");
             }
+        }
+        Ok(())
+    }
+
+    /// Forces an immediate WireGuard Noise IK handshake initiation (used after laptop sleep /
+    /// wall-clock jumps or prolonged peer silence to probe liveness and rekey cleanly).
+    async fn force_handshake_reinit(&mut self) -> Result<()> {
+        let mut init_buf = vec![0u8; 256];
+        if let TunnResult::WriteToNetwork(init_pkt) =
+            self.tunn.format_handshake_initiation(&mut init_buf, true)
+        {
+            self.udp
+                .send(init_pkt)
+                .await
+                .context("WireGuard UDP handshake re-init send failed")?;
         }
         Ok(())
     }
@@ -654,6 +674,7 @@ impl WgStack {
             has_ipv4,
             has_ipv6,
             start_instant,
+            last_rx_instant: Instant::now(),
             enc_buf: vec![0u8; buf_cap],
             dec_buf: vec![0u8; buf_cap],
         };
@@ -981,10 +1002,13 @@ async fn bridge_tcp_over_wireguard(
     let mut pending_to_wg_off: usize = 0;
     let mut pending_to_local: VecDeque<u8> = VecDeque::with_capacity(64 * 1024);
 
-    // Independent 250ms WireGuard timer tick so keepalives & 120s Noise rekeys never starve
+    // Independent 250ms WireGuard timer tick so keepalives & 120s Noise rekeys never starve,
+    // plus wall-clock jump / sleep & dead-peer detection so Wi-Fi switches recover cleanly.
     let mut wg_timer = tokio::time::interval(Duration::from_millis(250));
     wg_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut zero_delay_bursts: u8 = 0;
+    let mut last_wall_time = SystemTime::now();
+    let mut forced_rekey_at: Option<Instant> = None;
 
     loop {
         // 1. Poll smoltcp state machine and push all generated IP packets into WireGuard UDP
@@ -1171,6 +1195,43 @@ async fn bridge_tcp_over_wireguard(
                 }
             }
             _ = wg_timer.tick() => {
+                let now_wall = SystemTime::now();
+                let wall_jump = now_wall
+                    .duration_since(last_wall_time)
+                    .unwrap_or(Duration::ZERO);
+                last_wall_time = now_wall;
+
+                if wall_jump >= Duration::from_secs(8) && ever_established {
+                    info!(
+                        sleep_secs = wall_jump.as_secs(),
+                        "System sleep or clock jump detected — re-probing WireGuard peer"
+                    );
+                    if let Err(err) = stack.force_handshake_reinit().await {
+                        bail!(
+                            "WireGuard network interface changed after sleep ({err:#}) — reconnecting."
+                        );
+                    }
+                    forced_rekey_at = Some(Instant::now());
+                }
+
+                if let Some(rekey_t) = forced_rekey_at {
+                    if stack.last_rx_instant >= rekey_t {
+                        forced_rekey_at = None;
+                    } else if rekey_t.elapsed() >= Duration::from_secs(6) {
+                        bail!(
+                            "WireGuard peer unreachable after network drop or sleep — reconnecting with a fresh tunnel."
+                        );
+                    }
+                } else if ever_established
+                    && stack.last_rx_instant.elapsed() >= Duration::from_secs(40)
+                {
+                    debug!("WireGuard peer silent for 40s — sending handshake probe");
+                    if let Err(err) = stack.force_handshake_reinit().await {
+                        bail!("WireGuard UDP probe failed ({err:#}) — reconnecting.");
+                    }
+                    forced_rekey_at = Some(Instant::now());
+                }
+
                 stack.tick_wg_timers().await?;
             }
             _ = tokio::time::sleep(smol_delay) => {}

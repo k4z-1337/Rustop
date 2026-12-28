@@ -76,7 +76,7 @@ Classic Windows Remote Desktop Connection (`mstsc.exe`) nailed simplicity — op
 | **Local Resources** | Audio playback (local / remote / mute) & quality, microphone capture (`MS-RDPEAI`), keyboard hook modes, bidirectional native clipboard (Windows, macOS, Linux), printers & Windows Easy Print, smart cards, serial/parallel ports, PnP, drives & custom local folders (`RDPDR`) |
 | **Experience** | Connection speed presets (Auto-detect, Modem, Broadband, Satellite, WAN, LAN), all 6 classic visual performance flags, persistent EGFX bitmap caching, automatic reconnection, EGFX / H.264 pipeline, bulk compression |
 | **Advanced & Enterprise** | NLA / CredSSP / TLS, Server Authentication modes (*Warn me* with X.509 SHA-256 TOFU pinning & MITM change warning, *Do not connect* strict CA verification, *Connect without warning*), **RD Gateway** (`MS-TSGU` & `MS-RPCH`), `/admin`, Restricted Admin, Remote Credential Guard, Alternate Shell, Load Balance Info, Hyper-V VMConnect |
-| **Active Session Extras** | Multi-session tabs, floating connection bar with live RTT (ms) & FPS telemetry, one-click `Ctrl+Alt+Del` / `Win` / `Alt+Tab` / `Task Manager` / `Alt+F4` / `PrintScreen`, lossless PNG screenshots, collapsible live diagnostics drawer, TCP **Ping** tester, and **Wake-on-LAN** |
+| **Active Session Extras** | Multi-session tabs, flat draggable/shrinkable fullscreen connection bar with live RTT & FPS telemetry, **Quick-Switch Command Palette (`Ctrl+Alt+K`)**, **Paste as Keystrokes (`Ctrl+Alt+V`)** for lock screens & UAC, **Instant Screenshot to Clipboard (`Ctrl+Alt+S`)** + lossless PNG save, **Drag-and-Drop File Transfer** directly onto live RDP sessions, **Built-in Userspace WireGuard Tunnel** (`.conf` drop, zero admin/OS VPN changes, sleep-aware auto-reconnect), **Screen Capture Shield (`Ctrl+Alt+P`)** + IP masking, **Windows Hello / Master PIN App Lock (`Ctrl+Alt+L`)** with Idle Auto-Lock, native Windows Taskbar Jump List, TCP **Ping**, and **Wake-on-LAN** |
 
 ---
 
@@ -104,8 +104,13 @@ rustop --list-profiles
 | Shortcut | Action |
 |---|---|
 | `Enter` (Launcher) | Connect immediately |
+| `Ctrl+Alt+K` | Quick-Switch Command Palette (jump tabs, saved profiles, or actions) |
+| `Ctrl+Alt+V` (Session) | Paste clipboard text as hardware keystrokes (works on lock screens & UAC; `Esc` cancels) |
+| `Ctrl+Alt+S` (Session) | Instant Screenshot straight to OS clipboard |
 | `Ctrl+Alt+Enter` (Session) | Toggle Full Screen |
-| `Keys ▾` (Connection Bar) | Send `Ctrl+Alt+Del`, `Win`, `Alt+Tab`, `Ctrl+Shift+Esc`, `Alt+F4`, `PrintScreen` |
+| `Ctrl+Alt+P` | Toggle Screen Capture Shield (black out window from OBS/Discord/screenshots) |
+| `Ctrl+Alt+L` | Lock Rustop immediately (Windows Hello / Master PIN) |
+| `Keys ▾` (Toolbar / Bar) | Send `Ctrl+Alt+Del`, `Win`, `Alt+Tab`, `Ctrl+Shift+Esc`, `Alt+F4`, `PrintScreen` |
 
 ---
 

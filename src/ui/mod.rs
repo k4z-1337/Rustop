@@ -2,7 +2,7 @@ pub mod launcher;
 pub mod viewer;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Frame, Layout, Margin, Pos2, RichText, Stroke, Vec2, ViewportCommand};
 use tracing::{error, info, warn};
@@ -16,6 +16,7 @@ use crate::keymap::{
     combo_alt_f4, combo_alt_tab, combo_ctrl_alt_del, combo_print_screen, combo_task_manager,
     combo_win_key,
 };
+use crate::lock::{prompt_windows_hello, windows_hello_available};
 use crate::privacy::{apply_capture_protection, mask_host, safe_window_title};
 use crate::profile::{ConnectionProfile, ProfileStore, ScalingMode, ThemePreference};
 use crate::rdp_file::{export_rdp_file, import_rdp_file};
@@ -69,8 +70,36 @@ pub struct RustopApp {
     show_diagnostics: bool,
     show_trusted_certs_modal: bool,
     show_help_modal: bool,
+    show_lock_settings_modal: bool,
     show_clear_data_confirm: bool,
     public_mode: bool,
+
+    // Quick-Switch Command Palette (Ctrl+Alt+K)
+    show_quick_switch: bool,
+    quick_switch_query: String,
+    quick_switch_selected: usize,
+    quick_switch_focus_needed: bool,
+
+    // Application Lock (Windows Hello / Salted Master PIN + Idle Auto-Lock)
+    app_locked: bool,
+    lock_pin_input: String,
+    lock_error: Option<String>,
+    lock_failed_attempts: u32,
+    lock_cooldown_until: Option<Instant>,
+    lock_focus_needed: bool,
+    hello_available: bool,
+    hello_pending: bool,
+    hello_auto_triggered: bool,
+    hello_tx: std::sync::mpsc::Sender<Result<bool, String>>,
+    hello_rx: std::sync::mpsc::Receiver<Result<bool, String>>,
+    hello_avail_rx: std::sync::mpsc::Receiver<bool>,
+    lock_new_pin: String,
+    lock_confirm_pin: String,
+    lock_setup_status: Option<(bool, String)>,
+    last_activity: Instant,
+
+    // Non-blocking transient toast feedback for screenshots, keystroke paste, and file drops
+    toast_message: Option<(bool, String, Instant)>,
 
     // OS-level screen capture protection tracking (applied on startup, toggle, and fullscreen transitions)
     last_applied_capture_protection: Option<bool>,
@@ -168,8 +197,19 @@ impl RustopApp {
         let (cert_prompt_tx, cert_prompt_rx) = std::sync::mpsc::channel();
         let (ping_tx, ping_rx) = std::sync::mpsc::channel();
         let (wg_test_tx, wg_test_rx) = std::sync::mpsc::channel();
+        let (hello_tx, hello_rx) = std::sync::mpsc::channel();
+        let (hello_avail_tx, hello_avail_rx) = std::sync::mpsc::channel();
+        {
+            let ctx_probe = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let avail = windows_hello_available();
+                let _ = hello_avail_tx.send(avail);
+                ctx_probe.request_repaint();
+            });
+        }
         let kbd_hook = SystemKeyboardHook::new(cc.egui_ctx.clone());
         let initial_protect = store.protect_from_capture;
+        let start_locked = store.lock.is_actively_configured();
 
         Ok(Self {
             rt,
@@ -183,8 +223,30 @@ impl RustopApp {
             show_diagnostics: false,
             show_trusted_certs_modal: false,
             show_help_modal: false,
+            show_lock_settings_modal: false,
             show_clear_data_confirm: false,
             public_mode: cli.public_mode,
+            show_quick_switch: false,
+            quick_switch_query: String::new(),
+            quick_switch_selected: 0,
+            quick_switch_focus_needed: false,
+            app_locked: start_locked,
+            lock_pin_input: String::new(),
+            lock_error: None,
+            lock_failed_attempts: 0,
+            lock_cooldown_until: None,
+            lock_focus_needed: start_locked,
+            hello_available: false,
+            hello_pending: false,
+            hello_auto_triggered: false,
+            hello_tx,
+            hello_rx,
+            hello_avail_rx,
+            lock_new_pin: String::new(),
+            lock_confirm_pin: String::new(),
+            lock_setup_status: None,
+            last_activity: Instant::now(),
+            toast_message: None,
             last_applied_capture_protection: None,
             capture_reapply_frames: if initial_protect { 4 } else { 0 },
             last_window_title: String::new(),
@@ -201,6 +263,333 @@ impl RustopApp {
             startup_auto_connect,
             kbd_hook,
         })
+    }
+
+    fn show_toast(&mut self, ctx: &egui::Context, ok: bool, msg: impl Into<String>) {
+        let text = msg.into();
+        if matches!(self.active_view, ActiveView::Launcher) {
+            self.launcher.status_banner = Some((ok, text.clone()));
+        }
+        self.toast_message = Some((ok, text, Instant::now() + Duration::from_secs(3)));
+        ctx.request_repaint_after(Duration::from_secs(3));
+    }
+
+    fn active_toast(&mut self) -> Option<(bool, String)> {
+        if let Some((ok, msg, expires)) = &self.toast_message {
+            if Instant::now() < *expires {
+                return Some((*ok, msg.clone()));
+            }
+            self.toast_message = None;
+        }
+        None
+    }
+
+    fn open_quick_switch(&mut self) {
+        if self.app_locked {
+            return;
+        }
+        self.show_quick_switch = true;
+        self.quick_switch_query.clear();
+        self.quick_switch_selected = 0;
+        self.quick_switch_focus_needed = true;
+    }
+
+    fn trigger_lock(&mut self, ctx: &egui::Context, from_idle: bool) {
+        if !self.store.lock.is_actively_configured() {
+            self.show_toast(
+                ctx,
+                false,
+                "Configure a Master PIN or Windows Hello in Help → App Lock first.",
+            );
+            return;
+        }
+        self.app_locked = true;
+        self.lock_pin_input.clear();
+        self.lock_error = None;
+        self.lock_focus_needed = true;
+        self.hello_auto_triggered = false;
+        self.show_quick_switch = false;
+        self.show_help_modal = false;
+        self.show_lock_settings_modal = false;
+        self.show_trusted_certs_modal = false;
+        self.show_clear_data_confirm = false;
+        self.kbd_hook.set_mode(HookCaptureMode::Off);
+        let _ = self.kbd_hook.drain_events();
+        for s in &mut self.sessions {
+            s.release_all_input();
+        }
+        if from_idle && self.store.lock.disconnect_on_idle_lock {
+            if let Some(mut conn) = self.connecting_session.take() {
+                conn.disconnect();
+            }
+            for mut s in self.sessions.drain(..) {
+                s.disconnect();
+            }
+            self.active_view = ActiveView::Launcher;
+            if self.is_fullscreen {
+                self.is_fullscreen = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            let sz = self.desired_launcher_size();
+            self.ensure_compact_size(ctx, sz);
+        }
+        self.sync_window_title(ctx);
+    }
+
+    fn trigger_windows_hello(&mut self, ctx: &egui::Context) {
+        if self.hello_pending || !self.hello_available {
+            return;
+        }
+        self.hello_pending = true;
+        self.lock_error = None;
+        let tx = self.hello_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let res = prompt_windows_hello("Unlock Rustop Remote Desktop");
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn copy_screenshot_for_session(&mut self, ctx: &egui::Context, sid: Uuid) {
+        if let Some(session) = self.sessions.iter().find(|s| s.id == sid) {
+            match session.copy_screenshot_to_clipboard() {
+                Ok((w, h)) => {
+                    self.show_toast(
+                        ctx,
+                        true,
+                        format!("Copied screenshot ({w}×{h}) to clipboard"),
+                    );
+                }
+                Err(err) => {
+                    self.show_toast(ctx, false, format!("Copy screenshot failed: {err}"));
+                }
+            }
+        }
+    }
+
+    fn type_clipboard_for_session(&mut self, ctx: &egui::Context, sid: Uuid) {
+        let clip_text = match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+            Ok(t) => t,
+            Err(err) => {
+                self.show_toast(ctx, false, format!("Could not read clipboard text: {err}"));
+                return;
+            }
+        };
+        if clip_text.is_empty() {
+            self.show_toast(ctx, false, "Clipboard is empty — nothing to type.");
+            return;
+        }
+        let rt_handle = self.rt.handle().clone();
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
+            let typed = session.type_text_as_keystrokes(&rt_handle, &clip_text);
+            if typed == 0 {
+                self.show_toast(ctx, false, "Clipboard had no typeable characters.");
+            } else {
+                self.show_toast(
+                    ctx,
+                    true,
+                    format!("Typing {typed} character(s) as keystrokes (Esc to stop)"),
+                );
+            }
+        }
+    }
+
+    fn credentials_for_profile(&self, profile: &ConnectionProfile) -> SessionCredentials {
+        let matches_draft = self.launcher.draft.id == profile.id
+            || self.launcher.draft.general.resolved_host_port()
+                == profile.general.resolved_host_port();
+        let rdp_password = CredentialStore::get_rdp_password(profile.id).unwrap_or_else(|| {
+            if matches_draft {
+                self.launcher.password_input.clone()
+            } else {
+                String::new()
+            }
+        });
+        let gateway_password =
+            CredentialStore::get_gateway_password(profile.id).unwrap_or_else(|| {
+                if matches_draft {
+                    self.launcher.gateway_password_input.clone()
+                } else {
+                    String::new()
+                }
+            });
+        let wireguard_secrets = WireGuardSecrets {
+            private_key: CredentialStore::get_wg_private_key(profile.id).unwrap_or_else(|| {
+                if matches_draft {
+                    self.launcher.wg_secrets.private_key.clone()
+                } else {
+                    String::new()
+                }
+            }),
+            preshared_key: CredentialStore::get_wg_preshared_key(profile.id).unwrap_or_else(|| {
+                if matches_draft {
+                    self.launcher.wg_secrets.preshared_key.clone()
+                } else {
+                    String::new()
+                }
+            }),
+        };
+        SessionCredentials {
+            rdp_password,
+            gateway_password,
+            wireguard_secrets,
+        }
+    }
+
+    /// Reconnects an active tab in-place (spinning up a fresh WireGuard UDP socket + fresh RDP
+    /// session while preserving tab order, display mode, and fullscreen state).
+    fn reconnect_session_in_place(
+        &mut self,
+        ctx: &egui::Context,
+        sid: Uuid,
+        next_attempt: u32,
+        manual_trigger: bool,
+    ) {
+        let Some(idx) = self.sessions.iter().position(|s| s.id == sid) else {
+            return;
+        };
+        let profile = self.sessions[idx].profile.clone();
+        let scaling_mode = self.sessions[idx].scaling_mode;
+        let show_connection_bar = self.sessions[idx].show_connection_bar;
+        let pin_connection_bar = self.sessions[idx].pin_connection_bar;
+        let bar_x_ratio = self.sessions[idx].bar_x_ratio;
+        let bar_collapsed = self.sessions[idx].bar_collapsed;
+        let creds = self.credentials_for_profile(&profile);
+
+        // If NLA requires credentials that aren't stored in keyring, prompt cleanly on Launcher
+        if (profile.advanced.enable_nla
+            && (creds.rdp_password.is_empty() || profile.general.username.trim().is_empty()))
+            || (profile.advanced.wireguard.is_active()
+                && creds.wireguard_secrets.private_key.trim().is_empty())
+        {
+            if manual_trigger {
+                self.close_session(ctx, sid);
+                self.initiate_connect(
+                    ctx,
+                    profile,
+                    creds.rdp_password,
+                    creds.gateway_password,
+                    creds.wireguard_secrets,
+                    None,
+                );
+            } else {
+                self.sessions[idx].auto_reconnect_next_at = None;
+                self.sessions[idx].auto_reconnect_cancelled = true;
+            }
+            return;
+        }
+
+        let ctx_clone = ctx.clone();
+        let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            ctx_clone.request_repaint();
+        });
+
+        match ActiveSession::start(
+            profile,
+            creds,
+            self.rt.handle(),
+            Arc::clone(&self.trusted_certs),
+            self.cert_prompt_tx.clone(),
+            repaint_cb,
+        ) {
+            Ok(mut fresh) => {
+                fresh.scaling_mode = scaling_mode;
+                fresh.show_connection_bar = show_connection_bar;
+                fresh.pin_connection_bar = pin_connection_bar;
+                fresh.bar_x_ratio = bar_x_ratio;
+                fresh.bar_collapsed = bar_collapsed;
+                fresh.auto_reconnect_attempt = next_attempt;
+                // Keep `was_connected` true so subsequent failed reconnect attempts keep retrying
+                // up to `auto_reconnect_max_attempts`!
+                if let Ok(mut st) = fresh.shared.lock() {
+                    st.was_connected = true;
+                }
+                let new_id = fresh.id;
+                let mut old = std::mem::replace(&mut self.sessions[idx], fresh);
+                old.disconnect();
+                if self.active_view == ActiveView::Session(sid) {
+                    self.active_view = ActiveView::Session(new_id);
+                }
+                self.sync_window_title(ctx);
+                if manual_trigger {
+                    self.show_toast(ctx, true, "Reconnecting session...");
+                }
+            }
+            Err(err) => {
+                warn!(%err, "In-place session reconnect failed");
+                if let Ok(mut st) = self.sessions[idx].shared.lock() {
+                    st.state = SessionState::Failed(format!("Reconnect error: {err:#}"));
+                    st.unexpected_disconnect = true;
+                }
+                self.sessions[idx].auto_reconnect_attempt = next_attempt;
+                self.sessions[idx].auto_reconnect_next_at = None;
+            }
+        }
+    }
+
+    /// Drives WireGuard-aware exponential-backoff auto-reconnect (`2s -> 4s -> 8s -> 15s`)
+    /// for any live tab whose connection dropped unexpectedly (sleep, Wi-Fi change, tunnel drop).
+    fn poll_session_auto_reconnect(&mut self, ctx: &egui::Context) {
+        let mut due_reconnects: Vec<(Uuid, u32)> = Vec::new();
+        let now = Instant::now();
+
+        for session in &mut self.sessions {
+            let (state, was_connected, unexpected) = {
+                let st = session.shared.lock().unwrap_or_else(|e| e.into_inner());
+                (st.state.clone(), st.was_connected, st.unexpected_disconnect)
+            };
+
+            match state {
+                SessionState::Connected => {
+                    session.auto_reconnect_attempt = 0;
+                    session.auto_reconnect_next_at = None;
+                    session.auto_reconnect_cancelled = false;
+                }
+                SessionState::Disconnected(msg) | SessionState::Failed(msg) => {
+                    let eligible = session.profile.experience.auto_reconnect
+                        && was_connected
+                        && unexpected
+                        && !session.user_disconnected
+                        && !session.auto_reconnect_cancelled
+                        && classify_auth_failure(&msg).is_none();
+
+                    if !eligible {
+                        session.auto_reconnect_next_at = None;
+                        continue;
+                    }
+
+                    let max_attempts = session
+                        .profile
+                        .experience
+                        .auto_reconnect_max_attempts
+                        .max(1);
+                    if session.auto_reconnect_attempt >= max_attempts {
+                        session.auto_reconnect_next_at = None;
+                        continue;
+                    }
+
+                    if let Some(next_at) = session.auto_reconnect_next_at {
+                        if now >= next_at {
+                            session.auto_reconnect_next_at = None;
+                            due_reconnects.push((session.id, session.auto_reconnect_attempt + 1));
+                        }
+                    } else {
+                        const BACKOFF_SECS: [u64; 4] = [2, 4, 8, 15];
+                        let delay_s =
+                            BACKOFF_SECS[(session.auto_reconnect_attempt as usize).min(3)];
+                        session.auto_reconnect_next_at = Some(now + Duration::from_secs(delay_s));
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (sid, next_attempt) in due_reconnects {
+            info!(%sid, attempt = next_attempt, "Triggering WireGuard-aware in-place auto-reconnect");
+            self.reconnect_session_in_place(ctx, sid, next_attempt, false);
+        }
     }
 
     fn toggle_capture_protection(&mut self, ctx: &egui::Context) {
@@ -244,19 +633,23 @@ impl RustopApp {
     }
 
     fn sync_window_title(&mut self, ctx: &egui::Context) {
-        let session_title = match self.active_view {
-            ActiveView::Session(sid) => self
-                .sessions
-                .iter()
-                .find(|s| s.id == sid)
-                .map(|s| s.title.as_str()),
-            ActiveView::Launcher => None,
+        let desired = if self.app_locked {
+            "Rustop — Locked".to_owned()
+        } else {
+            let session_title = match self.active_view {
+                ActiveView::Session(sid) => self
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| s.title.as_str()),
+                ActiveView::Launcher => None,
+            };
+            safe_window_title(
+                session_title,
+                self.store.protect_from_capture,
+                self.store.mask_addresses,
+            )
         };
-        let desired = safe_window_title(
-            session_title,
-            self.store.protect_from_capture,
-            self.store.mask_addresses,
-        );
         if self.last_window_title != desired {
             self.last_window_title = desired.clone();
             ctx.send_viewport_cmd(ViewportCommand::Title(desired));
@@ -1604,27 +1997,21 @@ impl RustopApp {
             return;
         }
         let ctx = ui.ctx().clone();
-
-        // Keep OS-level Screen Capture Shield and redacted window title synced
-        self.sync_capture_protection();
-        self.sync_window_title(&ctx);
-
-        // Global Ctrl+Alt+P shortcut toggles Screen Capture Protection while on Launcher/modals
-        if matches!(self.active_view, ActiveView::Launcher)
-            && ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::P))
-        {
-            self.toggle_capture_protection(&ctx);
-        }
         let active_sid = match self.active_view {
             ActiveView::Session(sid) => Some(sid),
             ActiveView::Launcher => None,
         };
         let mut req_fullscreen = false;
-        let mut req_screenshot: Option<Uuid> = None;
+        let mut req_copy_screenshot: Option<Uuid> = None;
+        let mut req_save_screenshot: Option<Uuid> = None;
+        let mut req_type_clipboard: Option<Uuid> = None;
+        let mut req_quick_switch = false;
+        let mut req_lock_app = false;
         let mut req_toggle_shield = false;
         let mut req_toggle_mask = false;
         let mask_addresses = self.store.mask_addresses;
         let protect_from_capture = self.store.protect_from_capture;
+        let lock_configured = self.store.lock.is_actively_configured();
 
         egui::Panel::top("rustop_top_bar")
             .exact_size(28.0)
@@ -1704,10 +2091,12 @@ impl RustopApp {
                             }
                             if ui
                                 .small_button("Shot")
-                                .on_hover_text("Save remote desktop screenshot as PNG")
+                                .on_hover_text(
+                                    "Copy screenshot to clipboard (Ctrl+Alt+S) — Save PNG in Keys menu",
+                                )
                                 .clicked()
                             {
-                                req_screenshot = Some(sid);
+                                req_copy_screenshot = Some(sid);
                             }
                             if ui
                                 .small_button(session.scaling_mode.label())
@@ -1770,6 +2159,29 @@ impl RustopApp {
                                     ui.close();
                                 }
                                 ui.separator();
+                                if ui.button("Type Clipboard (Ctrl+Alt+V)").clicked() {
+                                    req_type_clipboard = Some(sid);
+                                    ui.close();
+                                }
+                                if ui.button("Copy Screenshot (Ctrl+Alt+S)").clicked() {
+                                    req_copy_screenshot = Some(sid);
+                                    ui.close();
+                                }
+                                if ui.button("Save Screenshot (PNG)...").clicked() {
+                                    req_save_screenshot = Some(sid);
+                                    ui.close();
+                                }
+                                if ui.button("Quick Switch (Ctrl+Alt+K)").clicked() {
+                                    req_quick_switch = true;
+                                    ui.close();
+                                }
+                                if lock_configured
+                                    && ui.button("Lock Rustop (Ctrl+Alt+L)").clicked()
+                                {
+                                    req_lock_app = true;
+                                    ui.close();
+                                }
+                                ui.separator();
                                 let mut win_shortcuts =
                                     session.profile.local_resources.keyboard_hook
                                         == crate::profile::KeyboardHookMode::OnRemoteComputer;
@@ -1825,8 +2237,20 @@ impl RustopApp {
         if req_toggle_mask {
             self.toggle_mask_addresses(&ctx);
         }
-        if let Some(sid) = req_screenshot {
+        if let Some(sid) = req_copy_screenshot {
+            self.copy_screenshot_for_session(&ctx, sid);
+        }
+        if let Some(sid) = req_save_screenshot {
             self.save_screenshot_for_session(sid);
+        }
+        if let Some(sid) = req_type_clipboard {
+            self.type_clipboard_for_session(&ctx, sid);
+        }
+        if req_quick_switch {
+            self.open_quick_switch();
+        }
+        if req_lock_app {
+            self.trigger_lock(&ctx, false);
         }
     }
 
@@ -1958,9 +2382,12 @@ impl RustopApp {
                     ui.add_space(6.0);
                     ui.label(RichText::new("Shortcuts").strong());
                     ui.label("• Enter: Connect");
+                    ui.label("• Ctrl+Alt+K: Quick-Switch Command Palette");
+                    ui.label("• Ctrl+Alt+V: Paste as Keystrokes (Lock/UAC safe)");
+                    ui.label("• Ctrl+Alt+S: Copy Screenshot to Clipboard");
                     ui.label("• Ctrl+Alt+Enter: Toggle Full Screen");
                     ui.label("• Ctrl+Alt+P: Toggle Screen Capture Protection");
-                    ui.label("• Keys ▾ bar: Send Ctrl+Alt+Del, Win, Alt+Tab");
+                    ui.label("• Ctrl+Alt+L: Lock Rustop");
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("CLI: rustop /v:host[:port] /u:user /f /w:W /h:H /admin")
@@ -1969,8 +2396,25 @@ impl RustopApp {
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
+                        let lock_label = if self.store.lock.is_actively_configured() {
+                            "App Lock: ON..."
+                        } else {
+                            "App Lock..."
+                        };
+                        if ui.button(lock_label).clicked() {
+                            self.show_lock_settings_modal = true;
+                            self.lock_setup_status = None;
+                        }
                         if ui.button("Trusted Certificates...").clicked() {
                             self.show_trusted_certs_modal = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if self.store.lock.is_actively_configured()
+                            && ui.button("Lock Now (Ctrl+Alt+L)").clicked()
+                        {
+                            self.trigger_lock(ctx, false);
                         }
                         let clear_btn = egui::Button::new(
                             RichText::new("Clear All Stored Data...")
@@ -1984,6 +2428,215 @@ impl RustopApp {
                 });
             if !open {
                 self.show_help_modal = false;
+            }
+        }
+
+        // App Lock & Idle Auto-Lock Configuration Modal
+        if self.show_lock_settings_modal {
+            let mut open = true;
+            let mut done_clicked = false;
+            let mut dirty = false;
+            let mut lock_now_clicked = false;
+            egui::Window::new("App Lock & Security")
+                .open(&mut open)
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(370.0);
+                    ui.label(
+                        "Protect saved RDP profiles and live sessions with Windows Hello and/or a Master PIN.",
+                    );
+                    ui.add_space(8.0);
+
+                    if ui
+                        .checkbox(
+                            &mut self.store.lock.enabled,
+                            "Require unlock on startup & manual lock (Ctrl+Alt+L)",
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+
+                    if cfg!(windows) {
+                        let hello_label = if self.hello_available {
+                            "Unlock with Windows Hello (Face / Fingerprint / Windows PIN)"
+                        } else {
+                            "Unlock with Windows Hello (not configured on this PC)"
+                        };
+                        ui.add_enabled_ui(self.hello_available, |ui| {
+                            if ui
+                                .checkbox(&mut self.store.lock.use_windows_hello, hello_label)
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    let pin_heading = if self.store.lock.has_master_pin() {
+                        "Master PIN / Passphrase (Configured)"
+                    } else {
+                        "Master PIN / Passphrase (Not set)"
+                    };
+                    ui.label(RichText::new(pin_heading).strong());
+                    ui.add_space(4.0);
+                    egui::Grid::new("lock_pin_setup_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .min_col_width(96.0)
+                        .show(ui, |ui| {
+                            ui.label("New PIN:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.lock_new_pin)
+                                    .password(true)
+                                    .hint_text("At least 4 characters")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+
+                            ui.label("Confirm PIN:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.lock_confirm_pin)
+                                    .password(true)
+                                    .hint_text("Re-enter PIN")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Set / Update PIN").clicked() {
+                            if self.lock_new_pin.chars().count() < 4 {
+                                self.lock_setup_status = Some((
+                                    false,
+                                    "Master PIN must be at least 4 characters.".to_owned(),
+                                ));
+                            } else if self.lock_new_pin != self.lock_confirm_pin {
+                                self.lock_setup_status =
+                                    Some((false, "PIN entries do not match.".to_owned()));
+                            } else {
+                                self.store.lock.set_master_pin(&self.lock_new_pin);
+                                self.store.lock.enabled = true;
+                                self.lock_new_pin.clear();
+                                self.lock_confirm_pin.clear();
+                                dirty = true;
+                                self.lock_setup_status = Some((
+                                    true,
+                                    "Master PIN saved (salted SHA-256) and App Lock enabled."
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                        if self.store.lock.has_master_pin()
+                            && ui.button("Remove PIN").clicked()
+                        {
+                            self.store.lock.clear_master_pin();
+                            if !self.store.lock.is_actively_configured() {
+                                self.store.lock.enabled = false;
+                            }
+                            dirty = true;
+                            self.lock_setup_status =
+                                Some((true, "Removed Master PIN.".to_owned()));
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.label(RichText::new("Idle Auto-Lock").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Lock after inactivity:");
+                        let cur_label = match self.store.lock.idle_lock_minutes {
+                            0 => "Off".to_owned(),
+                            m => format!("{m} minutes"),
+                        };
+                        egui::ComboBox::from_id_salt("idle_lock_minutes_combo")
+                            .selected_text(cur_label)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for mins in [0u32, 5, 10, 15, 30, 60] {
+                                    let label = if mins == 0 {
+                                        "Off".to_owned()
+                                    } else {
+                                        format!("{mins} minutes")
+                                    };
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.store.lock.idle_lock_minutes,
+                                            mins,
+                                            label,
+                                        )
+                                        .changed()
+                                    {
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                    });
+                    if ui
+                        .checkbox(
+                            &mut self.store.lock.disconnect_on_idle_lock,
+                            "Disconnect active RDP sessions on idle lock",
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+
+                    if self.store.lock.enabled && !self.store.lock.is_actively_configured() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Set a Master PIN or enable Windows Hello to activate App Lock.",
+                            )
+                            .color(Color32::from_rgb(235, 175, 65))
+                            .small(),
+                        );
+                    }
+
+                    if let Some((ok, msg)) = &self.lock_setup_status {
+                        ui.add_space(6.0);
+                        let col = if *ok {
+                            Color32::from_rgb(65, 200, 120)
+                        } else {
+                            Color32::from_rgb(235, 95, 95)
+                        };
+                        ui.label(RichText::new(msg).color(col).small());
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if self.store.lock.is_actively_configured()
+                            && ui.button("Test Lock Now").clicked()
+                        {
+                            lock_now_clicked = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Done").clicked() {
+                                done_clicked = true;
+                            }
+                        });
+                    });
+                });
+
+            if dirty && !self.public_mode {
+                let _ = self.store.save_default();
+            }
+            if lock_now_clicked {
+                self.show_lock_settings_modal = false;
+                self.trigger_lock(ctx, false);
+            } else if !open || done_clicked {
+                self.show_lock_settings_modal = false;
+                self.lock_new_pin.clear();
+                self.lock_confirm_pin.clear();
             }
         }
 
@@ -2070,6 +2723,639 @@ impl RustopApp {
             }
         }
     }
+
+    /// Full-window Application Lock screen blanking out both Launcher and live RDP sessions
+    /// until unlocked via Windows Hello or the salted Master PIN/Passphrase.
+    fn render_lock_screen(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.kbd_hook.set_mode(HookCaptureMode::Off);
+        let _ = self.kbd_hook.drain_events();
+
+        // Auto-prompt Windows Hello once on entering lock screen if configured & available
+        if self.store.lock.use_windows_hello
+            && self.hello_available
+            && !self.hello_auto_triggered
+            && !self.hello_pending
+        {
+            self.hello_auto_triggered = true;
+            self.trigger_windows_hello(ctx);
+        }
+
+        let dark = ui.visuals().dark_mode;
+        let bg = if dark {
+            Color32::from_rgb(16, 19, 25)
+        } else {
+            Color32::from_rgb(234, 238, 244)
+        };
+        let card_bg = if dark {
+            Color32::from_rgb(26, 30, 39)
+        } else {
+            Color32::WHITE
+        };
+        let card_border = if dark {
+            Color32::from_rgb(60, 70, 88)
+        } else {
+            Color32::from_rgb(198, 206, 218)
+        };
+
+        let mut unlock_succeeded = false;
+        let mut trigger_hello = false;
+        let cooldown_secs = self
+            .lock_cooldown_until
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .map(|d| d.as_secs().saturating_add(1));
+        if cooldown_secs.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(bg).inner_margin(Margin::ZERO))
+            .show(ui, |ui| {
+                let avail = ui.available_size();
+                let card_w = 340.0_f32.min((avail.x - 24.0).max(240.0));
+                let top_pad = ((avail.y - 245.0) * 0.42).max(18.0);
+                ui.add_space(top_pad);
+                ui.vertical_centered(|ui| {
+                    Frame::new()
+                        .fill(card_bg)
+                        .stroke(Stroke::new(1.0, card_border))
+                        .corner_radius(10.0)
+                        .inner_margin(Margin::same(22))
+                        .show(ui, |ui| {
+                            ui.set_width(card_w);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("Rustop is Locked").strong().size(17.0));
+                                ui.add_space(4.0);
+                                let sub = if self.sessions.is_empty() {
+                                    "Verify your identity to access saved connections."
+                                } else {
+                                    "Active remote sessions are hidden until you unlock."
+                                };
+                                ui.label(RichText::new(sub).weak().size(12.0));
+                                ui.add_space(14.0);
+
+                                if self.store.lock.use_windows_hello && self.hello_available {
+                                    let btn_text = if self.hello_pending {
+                                        "Waiting for Windows Hello..."
+                                    } else {
+                                        "Unlock with Windows Hello"
+                                    };
+                                    let hello_btn = egui::Button::new(
+                                        RichText::new(btn_text).strong().color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(0, 114, 206))
+                                    .min_size(Vec2::new(card_w - 20.0, 30.0));
+                                    if ui.add_enabled(!self.hello_pending, hello_btn).clicked() {
+                                        trigger_hello = true;
+                                    }
+                                    if self.store.lock.has_master_pin() {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("or enter Master PIN").weak().small(),
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+                                }
+
+                                if self.store.lock.has_master_pin() {
+                                    let mut try_pin = false;
+                                    let pin_resp = ui.add_enabled(
+                                        cooldown_secs.is_none(),
+                                        egui::TextEdit::singleline(&mut self.lock_pin_input)
+                                            .password(true)
+                                            .hint_text("Master PIN / Passphrase")
+                                            .desired_width(card_w - 20.0),
+                                    );
+                                    if self.lock_focus_needed {
+                                        self.lock_focus_needed = false;
+                                        pin_resp.request_focus();
+                                    }
+                                    if pin_resp.lost_focus()
+                                        && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                        && cooldown_secs.is_none()
+                                    {
+                                        try_pin = true;
+                                    }
+                                    ui.add_space(8.0);
+                                    let can_submit =
+                                        cooldown_secs.is_none() && !self.lock_pin_input.is_empty();
+                                    if ui
+                                        .add_enabled(
+                                            can_submit,
+                                            egui::Button::new("Unlock")
+                                                .min_size(Vec2::new(110.0, 26.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        try_pin = true;
+                                    }
+
+                                    if try_pin {
+                                        if self.store.lock.verify_master_pin(&self.lock_pin_input) {
+                                            unlock_succeeded = true;
+                                        } else {
+                                            self.lock_pin_input.clear();
+                                            self.lock_failed_attempts =
+                                                self.lock_failed_attempts.saturating_add(1);
+                                            if self.lock_failed_attempts >= 5 {
+                                                self.lock_cooldown_until =
+                                                    Some(Instant::now() + Duration::from_secs(3));
+                                                self.lock_failed_attempts = 0;
+                                                self.lock_error = Some(
+                                                    "Too many wrong PIN attempts — wait 3 seconds."
+                                                        .to_owned(),
+                                                );
+                                            } else {
+                                                self.lock_error =
+                                                    Some("Incorrect PIN. Try again.".to_owned());
+                                                self.lock_focus_needed = true;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if let Some(secs) = cooldown_secs {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!("Please wait {secs}s..."))
+                                            .color(Color32::from_rgb(235, 165, 65))
+                                            .small(),
+                                    );
+                                } else if let Some(err) = &self.lock_error {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(err)
+                                            .color(Color32::from_rgb(235, 95, 95))
+                                            .small(),
+                                    );
+                                }
+                            });
+                        });
+                });
+            });
+
+        if trigger_hello {
+            self.trigger_windows_hello(ctx);
+        }
+        if unlock_succeeded {
+            self.app_locked = false;
+            self.lock_pin_input.clear();
+            self.lock_error = None;
+            self.lock_failed_attempts = 0;
+            self.lock_cooldown_until = None;
+            self.last_activity = Instant::now();
+            self.sync_window_title(ctx);
+        }
+    }
+
+    /// Spotlight-style Quick-Switch Command Palette (`Ctrl+Alt+K`) working across
+    /// Launcher, Windowed sessions, and Fullscreen sessions.
+    fn render_quick_switch_palette(&mut self, ctx: &egui::Context) {
+        if !self.show_quick_switch {
+            return;
+        }
+
+        #[derive(Clone)]
+        enum QuickCmd {
+            SwitchTab(Uuid),
+            ConnectProfile(Box<ConnectionProfile>),
+            ConnectRecentHost(String),
+            NewConnection,
+            ToggleFullscreen,
+            CopyScreenshot(Uuid),
+            SaveScreenshot(Uuid),
+            TypeClipboard(Uuid),
+            ToggleCaptureShield,
+            ToggleMaskIp,
+            LockApp,
+            OpenLockSettings,
+        }
+
+        struct QuickEntry {
+            badge: &'static str,
+            title: String,
+            subtitle: String,
+            search_haystack: String,
+            cmd: QuickCmd,
+        }
+
+        let mask = self.store.mask_addresses;
+        let active_sid = match self.active_view {
+            ActiveView::Session(sid) => Some(sid),
+            ActiveView::Launcher => None,
+        };
+        let mut entries: Vec<QuickEntry> = Vec::new();
+
+        // 1. Open active session tabs
+        for (idx, s) in self.sessions.iter().enumerate() {
+            let state_lbl = s
+                .shared
+                .lock()
+                .map(|st| st.state.label())
+                .unwrap_or_else(|_| "Active".to_owned());
+            let title = if mask {
+                format!("Protected Session {}", idx + 1)
+            } else {
+                s.title.clone()
+            };
+            let hay = format!("tab active session {} {} {}", title, s.title, state_lbl)
+                .to_ascii_lowercase();
+            entries.push(QuickEntry {
+                badge: "TAB",
+                title,
+                subtitle: state_lbl,
+                search_haystack: hay,
+                cmd: QuickCmd::SwitchTab(s.id),
+            });
+        }
+
+        // 2. Saved profiles (favorites first)
+        let mut sorted_profiles = self.store.profiles.clone();
+        sorted_profiles.sort_by(|a, b| {
+            b.favorite
+                .cmp(&a.favorite)
+                .then_with(|| b.last_connected.cmp(&a.last_connected))
+                .then_with(|| a.display_title().cmp(&b.display_title()))
+        });
+        for prof in sorted_profiles {
+            let raw_title = prof.display_title();
+            let raw_addr = prof.general.display_address();
+            let title = if mask {
+                mask_host(&raw_title)
+            } else {
+                raw_title.clone()
+            };
+            let mut sub_parts = Vec::new();
+            if !prof.general.username.trim().is_empty() {
+                sub_parts.push(if mask {
+                    "••••".to_owned()
+                } else {
+                    prof.general.username.trim().to_owned()
+                });
+            }
+            if !mask && raw_addr != raw_title {
+                sub_parts.push(raw_addr.clone());
+            }
+            if prof.advanced.wireguard.is_active() {
+                sub_parts.push("WireGuard".to_owned());
+            }
+            let hay = format!(
+                "profile connect {} {} {} {}",
+                raw_title,
+                raw_addr,
+                prof.general.username,
+                if prof.advanced.wireguard.is_active() {
+                    "wireguard wg"
+                } else {
+                    ""
+                }
+            )
+            .to_ascii_lowercase();
+            entries.push(QuickEntry {
+                badge: if prof.favorite { "★" } else { "RDP" },
+                title,
+                subtitle: sub_parts.join(" • "),
+                search_haystack: hay,
+                cmd: QuickCmd::ConnectProfile(Box::new(prof)),
+            });
+        }
+
+        // 3. Recent computers not already in saved profiles
+        for host in &self.store.recent_computers {
+            let already = self.store.profiles.iter().any(|p| {
+                p.general.computer.eq_ignore_ascii_case(host)
+                    || p.general.display_address().eq_ignore_ascii_case(host)
+            });
+            if !already {
+                let title = if mask { mask_host(host) } else { host.clone() };
+                entries.push(QuickEntry {
+                    badge: "RECENT",
+                    title,
+                    subtitle: "Connect recent host".to_owned(),
+                    search_haystack: format!("recent host {host}").to_ascii_lowercase(),
+                    cmd: QuickCmd::ConnectRecentHost(host.clone()),
+                });
+            }
+        }
+
+        // 4. Quick commands
+        if let Some(sid) = active_sid {
+            entries.push(QuickEntry {
+                badge: "ACTION",
+                title: "Type Clipboard as Keystrokes".to_owned(),
+                subtitle: "Ctrl+Alt+V — works on lock screens & UAC".to_owned(),
+                search_haystack: "type paste clipboard keystrokes password lock uac".to_owned(),
+                cmd: QuickCmd::TypeClipboard(sid),
+            });
+            entries.push(QuickEntry {
+                badge: "ACTION",
+                title: "Copy Screenshot to Clipboard".to_owned(),
+                subtitle: "Ctrl+Alt+S — instant framebuffer copy".to_owned(),
+                search_haystack: "copy screenshot clipboard snap capture image".to_owned(),
+                cmd: QuickCmd::CopyScreenshot(sid),
+            });
+            entries.push(QuickEntry {
+                badge: "ACTION",
+                title: "Save Screenshot (PNG)...".to_owned(),
+                subtitle: "Save live remote desktop to disk".to_owned(),
+                search_haystack: "save screenshot png file image".to_owned(),
+                cmd: QuickCmd::SaveScreenshot(sid),
+            });
+            entries.push(QuickEntry {
+                badge: "ACTION",
+                title: if self.is_fullscreen {
+                    "Exit Full Screen".to_owned()
+                } else {
+                    "Enter Full Screen".to_owned()
+                },
+                subtitle: "Ctrl+Alt+Enter".to_owned(),
+                search_haystack: "fullscreen full screen window restore maximize".to_owned(),
+                cmd: QuickCmd::ToggleFullscreen,
+            });
+        }
+        entries.push(QuickEntry {
+            badge: "ACTION",
+            title: "New Connection (Launcher)".to_owned(),
+            subtitle: "Open main connection dialog".to_owned(),
+            search_haystack: "new connection launcher connect home".to_owned(),
+            cmd: QuickCmd::NewConnection,
+        });
+        entries.push(QuickEntry {
+            badge: "PRIVACY",
+            title: if self.store.protect_from_capture {
+                "Turn Off Screen Capture Shield".to_owned()
+            } else {
+                "Turn On Screen Capture Shield".to_owned()
+            },
+            subtitle: "Ctrl+Alt+P — hide window from OBS / Discord / screenshots".to_owned(),
+            search_haystack: "shield capture privacy screen share obs discord".to_owned(),
+            cmd: QuickCmd::ToggleCaptureShield,
+        });
+        entries.push(QuickEntry {
+            badge: "PRIVACY",
+            title: if mask {
+                "Show IP Addresses & Usernames".to_owned()
+            } else {
+                "Mask IP Addresses & Usernames (Streamer Mode)".to_owned()
+            },
+            subtitle: "Toggle IP masking in UI and Jump List".to_owned(),
+            search_haystack: "mask hide ip streamer mode privacy address".to_owned(),
+            cmd: QuickCmd::ToggleMaskIp,
+        });
+        if self.store.lock.is_actively_configured() {
+            entries.push(QuickEntry {
+                badge: "LOCK",
+                title: "Lock Rustop Now".to_owned(),
+                subtitle: "Ctrl+Alt+L — require Windows Hello / PIN".to_owned(),
+                search_haystack: "lock rustop pin hello security".to_owned(),
+                cmd: QuickCmd::LockApp,
+            });
+        }
+        entries.push(QuickEntry {
+            badge: "LOCK",
+            title: "App Lock & Security Settings...".to_owned(),
+            subtitle: "Configure Windows Hello, Master PIN, and Idle Auto-Lock".to_owned(),
+            search_haystack: "app lock security pin windows hello idle timeout settings".to_owned(),
+            cmd: QuickCmd::OpenLockSettings,
+        });
+
+        let query_lower = self.quick_switch_query.trim().to_ascii_lowercase();
+        let filtered: Vec<QuickEntry> = entries
+            .into_iter()
+            .filter(|e| {
+                query_lower.is_empty()
+                    || query_lower
+                        .split_whitespace()
+                        .all(|tok| e.search_haystack.contains(tok))
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            self.quick_switch_selected = 0;
+        } else if self.quick_switch_selected >= filtered.len() {
+            self.quick_switch_selected = filtered.len() - 1;
+        }
+
+        let mut close_palette = false;
+        let mut execute_cmd: Option<QuickCmd> = None;
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_palette = true;
+        }
+        if !filtered.is_empty() {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                self.quick_switch_selected = (self.quick_switch_selected + 1) % filtered.len();
+            } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                self.quick_switch_selected = if self.quick_switch_selected == 0 {
+                    filtered.len() - 1
+                } else {
+                    self.quick_switch_selected - 1
+                };
+            }
+        }
+
+        let palette_w = 430.0_f32.min((ctx.content_rect().width() - 24.0).max(260.0));
+        egui::Window::new("Quick Switch")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 44.0))
+            .frame(
+                Frame::new()
+                    .fill(if self.store.theme == ThemePreference::Dark {
+                        Color32::from_rgb(24, 28, 36)
+                    } else {
+                        Color32::from_rgb(248, 250, 252)
+                    })
+                    .stroke(Stroke::new(1.2, Color32::from_rgb(0, 120, 215)))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(10)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(palette_w);
+                let search_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.quick_switch_query)
+                        .hint_text("Jump to tab, saved server, or action... (↑/↓ Enter, Esc)")
+                        .desired_width(f32::INFINITY),
+                );
+                if self.quick_switch_focus_needed {
+                    self.quick_switch_focus_needed = false;
+                    search_resp.request_focus();
+                }
+                if search_resp.changed() {
+                    self.quick_switch_selected = 0;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                    && let Some(item) = filtered.get(self.quick_switch_selected)
+                {
+                    execute_cmd = Some(item.cmd.clone());
+                    close_palette = true;
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                if filtered.is_empty() {
+                    ui.label(RichText::new("No matching sessions, profiles, or actions.").weak());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for (idx, item) in filtered.iter().enumerate() {
+                                let selected = idx == self.quick_switch_selected;
+                                let row_bg = if selected {
+                                    Color32::from_rgb(0, 110, 200)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let resp = Frame::new()
+                                    .fill(row_bg)
+                                    .corner_radius(5.0)
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let badge_col = if selected {
+                                                Color32::from_rgb(200, 230, 255)
+                                            } else {
+                                                Color32::from_rgb(100, 170, 240)
+                                            };
+                                            ui.label(
+                                                RichText::new(item.badge)
+                                                    .color(badge_col)
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .strong(),
+                                            );
+                                            let title_col = if selected {
+                                                Color32::WHITE
+                                            } else {
+                                                ui.visuals().text_color()
+                                            };
+                                            ui.label(
+                                                RichText::new(&item.title)
+                                                    .color(title_col)
+                                                    .strong()
+                                                    .size(12.5),
+                                            );
+                                            if !item.subtitle.is_empty() {
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let sub_col = if selected {
+                                                            Color32::from_rgb(220, 236, 255)
+                                                        } else {
+                                                            ui.visuals().weak_text_color()
+                                                        };
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&item.subtitle)
+                                                                    .color(sub_col)
+                                                                    .size(11.0),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click());
+
+                                if resp.hovered() {
+                                    self.quick_switch_selected = idx;
+                                }
+                                if resp.clicked() {
+                                    execute_cmd = Some(item.cmd.clone());
+                                    close_palette = true;
+                                }
+                            }
+                        });
+                }
+            });
+
+        if close_palette {
+            self.show_quick_switch = false;
+        }
+
+        if let Some(cmd) = execute_cmd {
+            match cmd {
+                QuickCmd::SwitchTab(sid) => {
+                    self.active_view = ActiveView::Session(sid);
+                    self.sync_window_title(ctx);
+                }
+                QuickCmd::ConnectProfile(prof) => {
+                    let prof = *prof;
+                    let creds = self.credentials_for_profile(&prof);
+                    self.launcher.draft = prof.clone();
+                    self.active_view = ActiveView::Launcher;
+                    if self.is_fullscreen {
+                        self.exit_fullscreen_to_windowed(ctx, None);
+                    }
+                    self.initiate_connect(
+                        ctx,
+                        prof,
+                        creds.rdp_password,
+                        creds.gateway_password,
+                        creds.wireguard_secrets,
+                        None,
+                    );
+                }
+                QuickCmd::ConnectRecentHost(host) => {
+                    let mut prof = ConnectionProfile::default();
+                    prof.general.computer = host;
+                    self.launcher.draft = prof.clone();
+                    self.active_view = ActiveView::Launcher;
+                    if self.is_fullscreen {
+                        self.exit_fullscreen_to_windowed(ctx, None);
+                    }
+                    self.initiate_connect(
+                        ctx,
+                        prof,
+                        String::new(),
+                        String::new(),
+                        WireGuardSecrets::default(),
+                        None,
+                    );
+                }
+                QuickCmd::NewConnection => {
+                    self.active_view = ActiveView::Launcher;
+                    if self.is_fullscreen {
+                        self.exit_fullscreen_to_windowed(ctx, None);
+                    }
+                }
+                QuickCmd::ToggleFullscreen => {
+                    if self.is_fullscreen {
+                        self.exit_fullscreen_to_windowed(ctx, None);
+                    } else {
+                        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect)
+                            && rect.width() >= 640.0
+                            && rect.height() >= 480.0
+                        {
+                            self.last_windowed_session_size = rect.size();
+                        }
+                        self.is_fullscreen = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                        if self.store.protect_from_capture {
+                            self.capture_reapply_frames = 3;
+                        }
+                    }
+                }
+                QuickCmd::CopyScreenshot(sid) => self.copy_screenshot_for_session(ctx, sid),
+                QuickCmd::SaveScreenshot(sid) => self.save_screenshot_for_session(sid),
+                QuickCmd::TypeClipboard(sid) => self.type_clipboard_for_session(ctx, sid),
+                QuickCmd::ToggleCaptureShield => self.toggle_capture_protection(ctx),
+                QuickCmd::ToggleMaskIp => self.toggle_mask_addresses(ctx),
+                QuickCmd::LockApp => self.trigger_lock(ctx, false),
+                QuickCmd::OpenLockSettings => {
+                    self.show_lock_settings_modal = true;
+                    self.lock_setup_status = None;
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for RustopApp {
@@ -2080,12 +3366,88 @@ impl eframe::App for RustopApp {
         self.sync_capture_protection();
         self.sync_window_title(&ctx);
 
-        // Global Ctrl+Alt+P shortcut toggles Screen Capture Protection while on Launcher/modals
-        if matches!(self.active_view, ActiveView::Launcher)
-            && ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::P))
-        {
-            self.toggle_capture_protection(&ctx);
+        // Drain async Windows Hello availability & verification results
+        while let Ok(avail) = self.hello_avail_rx.try_recv() {
+            self.hello_available = avail;
         }
+        while let Ok(res) = self.hello_rx.try_recv() {
+            self.hello_pending = false;
+            match res {
+                Ok(true) => {
+                    self.app_locked = false;
+                    self.lock_pin_input.clear();
+                    self.lock_error = None;
+                    self.lock_failed_attempts = 0;
+                    self.lock_cooldown_until = None;
+                    self.last_activity = Instant::now();
+                    self.sync_window_title(&ctx);
+                }
+                Ok(false) => {
+                    self.lock_error = Some("Windows Hello verification was cancelled.".to_owned());
+                    self.lock_focus_needed = true;
+                }
+                Err(msg) => {
+                    self.lock_error = Some(msg);
+                    self.lock_focus_needed = true;
+                }
+            }
+        }
+
+        // Idle Auto-Lock monitor (tracks pointer/keyboard activity and wakes periodically)
+        if !self.app_locked
+            && self.store.lock.is_actively_configured()
+            && self.store.lock.idle_lock_minutes > 0
+        {
+            let had_activity =
+                ctx.input(|i| !i.events.is_empty() || i.pointer.delta().length_sq() > 0.0);
+            if had_activity {
+                self.last_activity = Instant::now();
+            } else {
+                let limit = Duration::from_secs(u64::from(self.store.lock.idle_lock_minutes) * 60);
+                if self.last_activity.elapsed() >= limit {
+                    self.trigger_lock(&ctx, true);
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                }
+            }
+        }
+
+        // When locked, render ONLY the opaque lock screen (zero sensitive Launcher/RDP pixels!)
+        if self.app_locked {
+            self.render_lock_screen(ui, &ctx);
+            return;
+        }
+
+        // Global shortcuts when not inside a live connected RDP canvas (viewer handles them when connected)
+        let active_session_connected = match self.active_view {
+            ActiveView::Session(sid) => self.sessions.iter().any(|s| {
+                s.id == sid
+                    && s.shared
+                        .lock()
+                        .is_ok_and(|st| st.state == SessionState::Connected)
+            }),
+            ActiveView::Launcher => false,
+        };
+        if !active_session_connected {
+            if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::P)) {
+                self.toggle_capture_protection(&ctx);
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::K)) {
+                if self.show_quick_switch {
+                    self.show_quick_switch = false;
+                } else {
+                    self.open_quick_switch();
+                }
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::L))
+                && self.store.lock.is_actively_configured()
+            {
+                self.trigger_lock(&ctx, false);
+            }
+        }
+
+        // Drive WireGuard-aware automatic reconnect for any dropped live session tabs
+        self.poll_session_auto_reconnect(&ctx);
 
         while let Ok(res) = self.ping_rx.try_recv() {
             self.launcher.ping_status = Some(res);
@@ -2180,10 +3542,14 @@ impl eframe::App for RustopApp {
             }
             ActiveView::Session(sid) => {
                 let mut viewer_actions = Vec::new();
+                let current_toast = self.active_toast();
+                let lock_configured = self.store.lock.is_actively_configured();
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
                     let modal_active = self.show_help_modal
+                        || self.show_lock_settings_modal
                         || self.show_trusted_certs_modal
-                        || self.show_clear_data_confirm;
+                        || self.show_clear_data_confirm
+                        || self.show_quick_switch;
                     if modal_active {
                         self.kbd_hook.set_mode(HookCaptureMode::Off);
                         let _ = self.kbd_hook.drain_events();
@@ -2195,6 +3561,8 @@ impl eframe::App for RustopApp {
                         &mut self.show_diagnostics,
                         self.store.protect_from_capture,
                         self.store.mask_addresses,
+                        lock_configured,
+                        current_toast.as_ref().map(|(ok, m)| (*ok, m.as_str())),
                         modal_active,
                         &self.kbd_hook,
                     );
@@ -2244,28 +3612,12 @@ impl eframe::App for RustopApp {
                             self.close_session(&ctx, sid);
                         }
                         ViewerAction::Reconnect => {
-                            if let Some(idx) = self.sessions.iter().position(|s| s.id == sid) {
-                                let profile = self.sessions[idx].profile.clone();
-                                self.close_session(&ctx, sid);
-                                let pw = CredentialStore::get_rdp_password(profile.id)
-                                    .unwrap_or_else(|| self.launcher.password_input.clone());
-                                let gw_pw = CredentialStore::get_gateway_password(profile.id)
-                                    .unwrap_or_else(|| {
-                                        self.launcher.gateway_password_input.clone()
-                                    });
-                                let wg_sec = WireGuardSecrets {
-                                    private_key: CredentialStore::get_wg_private_key(profile.id)
-                                        .unwrap_or_else(|| {
-                                            self.launcher.wg_secrets.private_key.clone()
-                                        }),
-                                    preshared_key: CredentialStore::get_wg_preshared_key(
-                                        profile.id,
-                                    )
-                                    .unwrap_or_else(|| {
-                                        self.launcher.wg_secrets.preshared_key.clone()
-                                    }),
-                                };
-                                self.initiate_connect(&ctx, profile, pw, gw_pw, wg_sec, None);
+                            self.reconnect_session_in_place(&ctx, sid, 0, true);
+                        }
+                        ViewerAction::CancelAutoReconnect => {
+                            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                                session.auto_reconnect_next_at = None;
+                                session.auto_reconnect_cancelled = true;
                             }
                         }
                         ViewerAction::BackToLauncher => {
@@ -2277,12 +3629,41 @@ impl eframe::App for RustopApp {
                         ViewerAction::SaveScreenshot => {
                             self.save_screenshot_for_session(sid);
                         }
+                        ViewerAction::CopyScreenshot => {
+                            self.copy_screenshot_for_session(&ctx, sid);
+                        }
+                        ViewerAction::TypeClipboard => {
+                            self.type_clipboard_for_session(&ctx, sid);
+                        }
+                        ViewerAction::OpenQuickSwitch => {
+                            self.open_quick_switch();
+                        }
+                        ViewerAction::LockApp => {
+                            self.trigger_lock(&ctx, false);
+                        }
+                        ViewerAction::DropFiles(paths) => {
+                            let rt_handle = self.rt.handle().clone();
+                            let drop_res = self
+                                .sessions
+                                .iter_mut()
+                                .find(|s| s.id == sid)
+                                .map(|s| s.transfer_dropped_files(&rt_handle, &paths));
+                            if let Some(res) = drop_res {
+                                match res {
+                                    Ok(msg) => self.show_toast(&ctx, true, msg),
+                                    Err(err) => {
+                                        self.show_toast(&ctx, false, format!("File drop: {err:#}"))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
         self.render_utility_modals(&ctx);
+        self.render_quick_switch_palette(&ctx);
 
         // Visual drag-and-drop highlight when hovering a WireGuard `.conf` or `.rdp` file over Launcher
         if matches!(self.active_view, ActiveView::Launcher)
