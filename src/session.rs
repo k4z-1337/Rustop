@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -46,6 +46,212 @@ pub struct SessionCredentials {
     pub gateway_password: String,
     pub wireguard_secrets: WireGuardSecrets,
     pub ssh_secrets: SshJumpSecrets,
+}
+
+/// Admin PowerShell one-liner that enables RDP microphone redirection on Windows Server
+/// (2019/2022/2025) and ensures Windows Audio services are running.
+pub const REMOTE_MIC_FIX_POWERSHELL: &str = r#"Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name fDisableAudioCapture -Value 0 -Type DWord; New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name fDisableAudioCapture -Value 0 -Type DWord; Set-Service Audiosrv -StartupType Automatic; Start-Service Audiosrv; Set-Service AudioEndpointBuilder -StartupType Automatic; Start-Service AudioEndpointBuilder; gpupdate /force; Write-Host 'Microphone redirection enabled! Now click Reconnect with Mic in Rustop.' -ForegroundColor Green"#;
+
+/// Hardware-keystroke macro that opens an elevated PowerShell prompt on the remote Windows host
+/// and runs `REMOTE_MIC_FIX_POWERSHELL` cleanly (user-triggered via the Mic Setup modal).
+pub fn remote_mic_fix_macro() -> String {
+    // Pass as Base64-encoded UTF-16LE `-EncodedCommand` so quotes/escaping never break over Win+R!
+    use base64::Engine as _;
+    let utf16_bytes: Vec<u8> = REMOTE_MIC_FIX_POWERSHELL
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16_bytes);
+    format!(
+        "{{WIN+R}}{{WAIT:450}}powershell -NoProfile -Command \"Start-Process powershell -Verb RunAs -ArgumentList '-NoExit','-EncodedCommand','{encoded}'\"{{ENTER}}"
+    )
+}
+
+/// Hardware-keystroke macro opening Windows Sound Settings on the remote host to inspect `Remote Audio`.
+pub const REMOTE_OPEN_SOUND_SETTINGS_MACRO: &str = "{WIN+R}{WAIT:400}ms-settings:sound{ENTER}";
+
+/// Live wire-level & local-device status of RDP microphone passthrough (`MS-RDPEAI` / `AUDIO_INPUT`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MicChannelStatus {
+    /// Microphone passthrough is disabled for this session.
+    #[default]
+    Disabled,
+    /// Enabled, but no local microphone was found on this computer.
+    NoLocalMic,
+    /// Requested in the RDP handshake (`ClientInfoFlags::AUDIO_CAPTURE`), waiting for remote Windows to open `AUDIO_INPUT`.
+    Requested,
+    /// Remote Windows opened `AUDIO_INPUT` and negotiated audio formats (`Remote Audio` mic ready!).
+    Negotiated,
+    /// Remote Windows is actively capturing live audio from your local microphone.
+    Capturing,
+    /// Remote or local capture reported an error.
+    Error(String),
+}
+
+impl MicChannelStatus {
+    pub fn is_confirmed_active(&self) -> bool {
+        matches!(self, Self::Negotiated | Self::Capturing)
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Disabled => "Mic: Off",
+            Self::NoLocalMic => "No Local Mic",
+            Self::Requested => "Mic: Waiting",
+            Self::Negotiated => "Mic: Ready",
+            Self::Capturing => "Mic: Live",
+            Self::Error(_) => "Mic: Error",
+        }
+    }
+}
+
+static AUDIO_MONITOR_REGISTRY: OnceLock<Mutex<HashMap<Uuid, Arc<Mutex<SessionSharedState>>>>> =
+    OnceLock::new();
+
+fn audio_monitor_registry() -> &'static Mutex<HashMap<Uuid, Arc<Mutex<SessionSharedState>>>> {
+    AUDIO_MONITOR_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_audio_monitor(session_id: Uuid, shared: Arc<Mutex<SessionSharedState>>) {
+    if let Ok(mut reg) = audio_monitor_registry().lock() {
+        reg.insert(session_id, shared);
+    }
+}
+
+fn unregister_audio_monitor(session_id: Uuid) {
+    if let Ok(mut reg) = audio_monitor_registry().lock() {
+        reg.remove(&session_id);
+    }
+}
+
+/// Classifies tracing log messages from `ironrdp_rdpeai::client` and `ironrdp_rdpsnd_native::capture`
+/// into live `MicChannelStatus` transitions.
+pub fn classify_rdpeai_trace(target: &str, message: &str) -> Option<MicChannelStatus> {
+    if target.starts_with("ironrdp_rdpeai") {
+        if message.contains("AUDIO_INPUT capture opened") {
+            return Some(MicChannelStatus::Capturing);
+        }
+        if message.contains("AUDIO_INPUT formats negotiated")
+            || message.contains("AUDIO_INPUT version negotiated")
+        {
+            return Some(MicChannelStatus::Negotiated);
+        }
+        if message.contains("AUDIO_INPUT capture open failed")
+            || message.contains("No common AUDIO_INPUT formats")
+        {
+            return Some(MicChannelStatus::Error(message.to_owned()));
+        }
+    } else if target.starts_with("ironrdp_rdpsnd_native::capture")
+        && (message.contains("Failed to start capture")
+            || message.contains("Audio stream failed")
+            || message.contains("No audio input device"))
+    {
+        return Some(MicChannelStatus::Error(message.to_owned()));
+    }
+    None
+}
+
+struct MessageVisitor {
+    message: String,
+}
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_owned();
+        }
+    }
+}
+
+/// Lightweight `tracing_subscriber::Layer` that listens to `ironrdp_rdpeai` and
+/// `ironrdp_rdpsnd_native::capture` wire events and updates the corresponding live session's
+/// `mic_status` in real time.
+pub struct AudioInputMonitorLayer;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AudioInputMonitorLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let target = event.metadata().target();
+        if !target.starts_with("ironrdp_rdpeai")
+            && !target.starts_with("ironrdp_rdpsnd_native::capture")
+        {
+            return;
+        }
+        let mut visitor = MessageVisitor {
+            message: String::new(),
+        };
+        event.record(&mut visitor);
+        let Some(new_status) = classify_rdpeai_trace(target, &visitor.message) else {
+            return;
+        };
+
+        // Match exact session via our dedicated RDP thread name (`rustop-rdp-<uuid>`)
+        let cur_thread = std::thread::current();
+        let thread_sid = cur_thread
+            .name()
+            .and_then(|n| n.strip_prefix("rustop-rdp-"))
+            .and_then(|s| Uuid::parse_str(s).ok());
+
+        let targets: Vec<Arc<Mutex<SessionSharedState>>> = {
+            let Ok(reg) = audio_monitor_registry().lock() else {
+                return;
+            };
+            if let Some(sid) = thread_sid {
+                reg.get(&sid).cloned().into_iter().collect()
+            } else {
+                // Capture worker thread (spawned by cpal): update active sessions with mic enabled
+                reg.values().cloned().collect()
+            }
+        };
+
+        for shared in targets {
+            if let Ok(mut st) = shared.lock() {
+                if st.mic_status == MicChannelStatus::Disabled {
+                    continue;
+                }
+                if st.mic_status != new_status {
+                    match &new_status {
+                        MicChannelStatus::Negotiated => {
+                            st.push_log(
+                                "Remote Windows negotiated AUDIO_INPUT microphone channel (Remote Audio ready)",
+                            );
+                        }
+                        MicChannelStatus::Capturing => {
+                            st.push_log("Remote Windows opened live microphone capture stream");
+                        }
+                        MicChannelStatus::Error(err) => {
+                            st.push_log(format!("Microphone channel error: {err}"));
+                        }
+                        _ => {}
+                    }
+                    st.mic_status = new_status.clone();
+                }
+            }
+        }
+    }
+}
+
+/// Returns a `tracing` layer pre-filtered to `ironrdp_rdpeai` and `ironrdp_rdpsnd_native::capture`
+/// so console logs stay quiet while live microphone wire status stays 100% accurate.
+pub fn audio_input_monitor_layer<S>()
+-> tracing_subscriber::filter::Filtered<AudioInputMonitorLayer, tracing_subscriber::EnvFilter, S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    use tracing_subscriber::Layer as _;
+    let filter = tracing_subscriber::EnvFilter::new(
+        "off,ironrdp_rdpeai=debug,ironrdp_rdpsnd_native::capture=debug",
+    );
+    AudioInputMonitorLayer.with_filter(filter)
 }
 
 /// Enumerates local OS microphones (`inputs`) and speakers (`outputs`) available for RDP audio passthrough.
@@ -196,6 +402,9 @@ pub struct SessionSharedState {
     pub pointer: RemotePointer,
     pub pointer_generation: u64,
     pub telemetry: SessionTelemetry,
+    pub mic_status: MicChannelStatus,
+    pub local_mic_name: Option<String>,
+    pub connected_at: Option<Instant>,
     pub logs: VecDeque<String>,
     pub pending_reconnect: Option<oneshot::Sender<AutoReconnectDecision>>,
 }
@@ -217,6 +426,9 @@ impl SessionSharedState {
                 nla_requested,
                 ..Default::default()
             },
+            mic_status: MicChannelStatus::Disabled,
+            local_mic_name: None,
+            connected_at: None,
             logs: VecDeque::with_capacity(120),
             pending_reconnect: None,
         }
@@ -792,6 +1004,38 @@ impl ActiveSession {
             height,
             profile.advanced.enable_nla,
         )));
+
+        // Pre-connect local microphone check & live AUDIO_INPUT wire monitor registration
+        if profile.local_resources.audio_recording {
+            let (local_mics, _) = list_local_audio_devices();
+            let chosen = profile.local_resources.audio_input_device.trim();
+            let matched_mic = if !chosen.is_empty() {
+                local_mics
+                    .iter()
+                    .find(|m| m.eq_ignore_ascii_case(chosen))
+                    .cloned()
+                    .or_else(|| local_mics.first().cloned())
+            } else {
+                local_mics.first().cloned()
+            };
+            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mic_name) = matched_mic {
+                st.mic_status = MicChannelStatus::Requested;
+                st.local_mic_name = Some(mic_name.clone());
+                st.push_log(format!(
+                    "Microphone passthrough requested (MS-RDPEAI AUDIO_INPUT) — local mic: '{mic_name}'"
+                ));
+            } else {
+                st.mic_status = MicChannelStatus::NoLocalMic;
+                st.local_mic_name = None;
+                st.push_log(
+                    "Microphone warning: Mic passthrough is ON, but no local microphone was found on this PC.",
+                );
+            }
+            drop(st);
+            register_audio_monitor(id, Arc::clone(&shared));
+        }
+
         {
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
             if profile.advanced.wireguard.is_active() {
@@ -917,6 +1161,7 @@ impl ActiveSession {
                         st.state = SessionState::Connected;
                         st.was_connected = true;
                         st.unexpected_disconnect = false;
+                        st.connected_at = Some(Instant::now());
                         st.pending_reconnect = None;
                         st.push_log("RDP session connected");
                         info!("RDP session connected");
@@ -1265,6 +1510,7 @@ impl ActiveSession {
 
     /// Requests a graceful RDP disconnect.
     pub fn disconnect(&mut self) {
+        unregister_audio_monitor(self.id);
         self.user_disconnected = true;
         self.auto_reconnect_next_at = None;
         if let Some(rec) = self.recorder.take() {
@@ -1643,6 +1889,12 @@ impl ActiveSession {
     }
 }
 
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        unregister_audio_monitor(self.id);
+    }
+}
+
 fn update_fps(st: &mut SessionSharedState, window_start: &mut Instant, count: &mut u32) {
     st.telemetry.frames_received = st.telemetry.frames_received.saturating_add(1);
     *count = count.saturating_add(1);
@@ -1923,6 +2175,35 @@ mod tests {
         assert!(cfg.connector().enable_audio_capture);
         assert!(!cfg.channels().audio_endpoints.enabled);
         assert!(!cfg.connector().redirect_multiple_audio_devices);
+    }
+
+    #[test]
+    fn audio_input_monitor_classifies_rdpeai_events_and_encodes_fix_macro() {
+        assert_eq!(
+            classify_rdpeai_trace("ironrdp_rdpeai::client", "AUDIO_INPUT version negotiated"),
+            Some(MicChannelStatus::Negotiated)
+        );
+        assert_eq!(
+            classify_rdpeai_trace("ironrdp_rdpeai::client", "AUDIO_INPUT formats negotiated"),
+            Some(MicChannelStatus::Negotiated)
+        );
+        assert_eq!(
+            classify_rdpeai_trace("ironrdp_rdpeai::client", "AUDIO_INPUT capture opened"),
+            Some(MicChannelStatus::Capturing)
+        );
+        assert!(matches!(
+            classify_rdpeai_trace("ironrdp_rdpeai::client", "AUDIO_INPUT capture open failed"),
+            Some(MicChannelStatus::Error(_))
+        ));
+        assert_eq!(
+            classify_rdpeai_trace("ironrdp_rdpeai::client", "unrelated debug log"),
+            None
+        );
+
+        let macro_str = remote_mic_fix_macro();
+        assert!(macro_str.starts_with("{WIN+R}{WAIT:450}powershell"));
+        assert!(macro_str.contains("-EncodedCommand"));
+        assert!(macro_str.ends_with("{ENTER}"));
     }
 
     #[test]

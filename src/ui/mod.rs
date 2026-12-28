@@ -2,6 +2,7 @@ pub mod launcher;
 pub mod viewer;
 pub mod wall;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,9 @@ use crate::profile::{
 use crate::rdp_file::{export_rdp_file, import_rdp_file};
 use crate::recorder::persist_recording;
 use crate::session::{
-    ActiveSession, CertTrustDecision, CertTrustPrompt, SessionCredentials, SessionState,
-    classify_auth_failure, list_local_audio_devices,
+    ActiveSession, CertTrustDecision, CertTrustPrompt, MicChannelStatus, REMOTE_MIC_FIX_POWERSHELL,
+    REMOTE_OPEN_SOUND_SETTINGS_MACRO, SessionCredentials, SessionState, classify_auth_failure,
+    list_local_audio_devices, remote_mic_fix_macro,
 };
 use crate::snippets::CommandSnippet;
 use crate::ssh_tunnel::{SshJumpSecrets, probe_ssh_tunnel};
@@ -87,8 +89,13 @@ pub struct RustopApp {
     show_lock_settings_modal: bool,
     show_snippets_modal: bool,
     show_vault_modal: bool,
+    show_mic_modal: bool,
     show_clear_data_confirm: bool,
     public_mode: bool,
+
+    // Per-session one-shot notification trackers for automatic post-connect microphone checks
+    mic_check_notified: HashSet<Uuid>,
+    mic_active_notified: HashSet<Uuid>,
 
     // Command Snippets editor state
     snippet_edit_name: String,
@@ -270,8 +277,11 @@ impl RustopApp {
             show_lock_settings_modal: false,
             show_snippets_modal: false,
             show_vault_modal: false,
+            show_mic_modal: false,
             show_clear_data_confirm: false,
             public_mode: cli.public_mode,
+            mic_check_notified: HashSet::new(),
+            mic_active_notified: HashSet::new(),
             snippet_edit_name: String::new(),
             snippet_edit_body: String::new(),
             snippet_edit_desc: String::new(),
@@ -599,6 +609,15 @@ impl RustopApp {
         None
     }
 
+    fn open_mic_modal(&mut self) {
+        if self.launcher.audio_input_devices.is_empty() {
+            let (ins, outs) = list_local_audio_devices();
+            self.launcher.audio_input_devices = ins;
+            self.launcher.audio_output_devices = outs;
+        }
+        self.show_mic_modal = true;
+    }
+
     fn open_quick_switch(&mut self) {
         if self.app_locked {
             return;
@@ -628,6 +647,7 @@ impl RustopApp {
         self.show_lock_settings_modal = false;
         self.show_snippets_modal = false;
         self.show_vault_modal = false;
+        self.show_mic_modal = false;
         self.show_trusted_certs_modal = false;
         self.show_clear_data_confirm = false;
         self.kbd_hook.set_mode(HookCaptureMode::Off);
@@ -870,6 +890,80 @@ impl RustopApp {
                 self.sessions[idx].auto_reconnect_attempt = next_attempt;
                 self.sessions[idx].auto_reconnect_next_at = None;
             }
+        }
+    }
+
+    /// Automatically checks local + wire-level `AUDIO_INPUT` (`MS-RDPEAI`) microphone status
+    /// on connected sessions and notifies the user cleanly if remote Windows hasn't opened the mic.
+    fn poll_mic_status(&mut self, ctx: &egui::Context) {
+        let mut toast_to_show: Option<(bool, String)> = None;
+        let mut need_delayed_repaint = false;
+
+        for session in &self.sessions {
+            if !session.profile.local_resources.audio_recording {
+                continue;
+            }
+            let (state, mic_status, local_mic, connected_at) = {
+                let st = session.shared.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    st.state.clone(),
+                    st.mic_status.clone(),
+                    st.local_mic_name.clone(),
+                    st.connected_at,
+                )
+            };
+            if state != SessionState::Connected {
+                continue;
+            }
+            match mic_status {
+                MicChannelStatus::Negotiated | MicChannelStatus::Capturing => {
+                    if self.mic_active_notified.insert(session.id) {
+                        let dev = local_mic.as_deref().unwrap_or("System Default");
+                        toast_to_show =
+                            Some((true, format!("Microphone active on remote Windows ({dev})")));
+                    }
+                }
+                MicChannelStatus::NoLocalMic => {
+                    if self.mic_check_notified.insert(session.id) {
+                        toast_to_show = Some((
+                            false,
+                            "Mic passthrough ON, but no local microphone found — click 'Mic' to check."
+                                .to_owned(),
+                        ));
+                    }
+                }
+                MicChannelStatus::Error(err) => {
+                    if self.mic_check_notified.insert(session.id) {
+                        toast_to_show = Some((
+                            false,
+                            format!("Microphone error: {err} — click 'Mic' for setup & fixes."),
+                        ));
+                    }
+                }
+                MicChannelStatus::Requested => {
+                    if let Some(t) = connected_at {
+                        if t.elapsed() >= Duration::from_secs(5) {
+                            if self.mic_check_notified.insert(session.id) {
+                                toast_to_show = Some((
+                                    false,
+                                    "Mic requested — if Windows shows no input device, click 'Mic' to check / auto-enable."
+                                        .to_owned(),
+                                ));
+                            }
+                        } else {
+                            need_delayed_repaint = true;
+                        }
+                    }
+                }
+                MicChannelStatus::Disabled => {}
+            }
+        }
+
+        if need_delayed_repaint {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if let Some((ok, msg)) = toast_to_show {
+            self.show_toast(ctx, ok, msg);
         }
     }
 
@@ -1354,6 +1448,8 @@ impl RustopApp {
     }
 
     fn close_session(&mut self, ctx: &egui::Context, sid: Uuid) {
+        self.mic_check_notified.remove(&sid);
+        self.mic_active_notified.remove(&sid);
         if let Some(idx) = self.sessions.iter().position(|s| s.id == sid) {
             let mut removed = self.sessions.remove(idx);
             removed.disconnect();
@@ -2598,6 +2694,7 @@ impl RustopApp {
         let mut req_run_snippet: Option<(Uuid, String)> = None;
         let mut req_open_snippets = false;
         let mut req_toggle_mic: Option<Uuid> = None;
+        let mut req_open_mic_modal = false;
         let mut req_toggle_wall = false;
         let mut req_hide_to_tray = false;
         let mut req_quick_switch = false;
@@ -2753,6 +2850,76 @@ impl RustopApp {
                                     ScalingMode::NativeOneToOne => ScalingMode::DynamicResize,
                                 };
                             }
+                            let (mic_status, mic_connected_at, mic_state_connected) = session
+                                .shared
+                                .lock()
+                                .map(|st| {
+                                    (
+                                        st.mic_status.clone(),
+                                        st.connected_at,
+                                        st.state == SessionState::Connected,
+                                    )
+                                })
+                                .unwrap_or((MicChannelStatus::Disabled, None, false));
+                            let (mic_btn_label, mic_btn_col, mic_btn_tip) = match &mic_status {
+                                MicChannelStatus::Capturing => (
+                                    "Mic: Live",
+                                    Color32::from_rgb(55, 215, 125),
+                                    "Microphone passthrough is actively capturing audio — click for diagnostics",
+                                ),
+                                MicChannelStatus::Negotiated => (
+                                    "Mic: Ready",
+                                    Color32::from_rgb(55, 215, 125),
+                                    "Remote Windows negotiated 'Remote Audio' microphone — click for diagnostics",
+                                ),
+                                MicChannelStatus::NoLocalMic => (
+                                    "No Mic",
+                                    Color32::from_rgb(235, 95, 95),
+                                    "No local microphone found on this PC — click to re-scan & check",
+                                ),
+                                MicChannelStatus::Error(_) => (
+                                    "Mic !",
+                                    Color32::from_rgb(235, 95, 95),
+                                    "Microphone passthrough reported an error — click to inspect & fix",
+                                ),
+                                MicChannelStatus::Requested => {
+                                    if mic_state_connected
+                                        && mic_connected_at
+                                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+                                    {
+                                        (
+                                            "Mic ?",
+                                            Color32::from_rgb(245, 190, 70),
+                                            "Mic requested, waiting on remote Windows — click to check or 1-click auto-enable on Windows Server",
+                                        )
+                                    } else {
+                                        (
+                                            "Mic...",
+                                            Color32::from_rgb(115, 185, 245),
+                                            "Requesting MS-RDPEAI microphone channel from remote Windows — click for status",
+                                        )
+                                    }
+                                }
+                                MicChannelStatus::Disabled => (
+                                    "Mic",
+                                    ui.visuals().text_color(),
+                                    "Microphone passthrough is OFF — click to enable, check, or set up remote Windows",
+                                ),
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(mic_btn_label)
+                                            .size(11.5)
+                                            .color(mic_btn_col),
+                                    )
+                                    .small(),
+                                )
+                                .on_hover_text(mic_btn_tip)
+                                .clicked()
+                            {
+                                req_open_mic_modal = true;
+                            }
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -2863,6 +3030,10 @@ impl RustopApp {
                                     req_toggle_mic = Some(sid);
                                     ui.close();
                                 }
+                                if ui.button("Check / Setup Remote Microphone...").clicked() {
+                                    req_open_mic_modal = true;
+                                    ui.close();
+                                }
                                 if lock_configured
                                     && ui.button("Lock Rustop (Ctrl+Alt+L)").clicked()
                                 {
@@ -2945,6 +3116,9 @@ impl RustopApp {
         }
         if let Some(sid) = req_toggle_mic {
             self.toggle_microphone_for_session(&ctx, sid);
+        }
+        if req_open_mic_modal {
+            self.open_mic_modal();
         }
         if req_toggle_wall {
             self.toggle_wall_view(&ctx);
@@ -3654,6 +3828,340 @@ impl RustopApp {
             }
         }
 
+        // Live Microphone Passthrough Check & 1-Click Remote Windows Setup Modal
+        if self.show_mic_modal {
+            let mut open = true;
+            let mut do_auto_fix: Option<Uuid> = None;
+            let mut do_open_sound: Option<Uuid> = None;
+            let mut do_copy_ps = false;
+            let mut do_rescan = false;
+            let mut do_reconnect_with_mic: Option<Uuid> = None;
+
+            let active_sid = match self.active_view {
+                ActiveView::Session(sid) => Some(sid),
+                _ => None,
+            };
+            let session_info = active_sid.and_then(|sid| {
+                self.sessions.iter().find(|s| s.id == sid).map(|s| {
+                    let st = s.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        sid,
+                        st.state == SessionState::Connected,
+                        s.profile.local_resources.audio_recording,
+                        st.mic_status.clone(),
+                        st.local_mic_name.clone(),
+                        st.connected_at,
+                    )
+                })
+            });
+
+            egui::Window::new("Microphone Passthrough Check & Setup")
+                .open(&mut open)
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(430.0);
+
+                    let (sid_opt, is_connected, mic_enabled, mic_status, local_mic, connected_at) =
+                        match session_info {
+                            Some((sid, conn, en, st, loc, at)) => {
+                                (Some(sid), conn, en, st, loc, at)
+                            }
+                            None => (
+                                None,
+                                false,
+                                self.launcher.draft.local_resources.audio_recording,
+                                MicChannelStatus::Disabled,
+                                self.launcher.audio_input_devices.first().cloned(),
+                                None,
+                            ),
+                        };
+
+                    let green = Color32::from_rgb(65, 205, 125);
+                    let amber = Color32::from_rgb(240, 185, 65);
+                    let red = Color32::from_rgb(235, 95, 95);
+                    let blue = Color32::from_rgb(105, 180, 245);
+
+                    Frame::new()
+                        .stroke(Stroke::new(
+                            1.0,
+                            ui.visuals().widgets.noninteractive.bg_stroke.color,
+                        ))
+                        .corner_radius(6.0)
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::Grid::new("mic_diag_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 7.0])
+                                .min_col_width(135.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("1. Local Microphone:").strong());
+                                    if let Some(name) = &local_mic {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("✓ {name}")).color(green),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else if let Some(first) =
+                                        self.launcher.audio_input_devices.first()
+                                    {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("✓ {first}")).color(green),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("✗ No local microphone detected")
+                                                    .color(red),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("2. RDP Handshake:").strong());
+                                    if mic_enabled {
+                                        ui.label(
+                                            RichText::new("✓ Requested (MS-RDPEAI Remote Audio)")
+                                                .color(green),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("○ Disabled for this session").weak(),
+                                        );
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("3. Remote Windows:").strong());
+                                    match &mic_status {
+                                        MicChannelStatus::Capturing => {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "✓ Live — remote Windows is actively capturing your mic!",
+                                                    )
+                                                    .color(green),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        MicChannelStatus::Negotiated => {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "✓ Ready — 'Remote Audio' microphone negotiated!",
+                                                    )
+                                                    .color(green),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        MicChannelStatus::Requested => {
+                                            if is_connected
+                                                && connected_at.is_some_and(|t| {
+                                                    t.elapsed() >= Duration::from_secs(5)
+                                                })
+                                            {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "⚠ Not opened yet — Windows Server blocks mic redirection by default (fDisableAudioCapture = 1).",
+                                                        )
+                                                        .color(amber),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            } else {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "⏳ Waiting for remote Windows AUDIO_INPUT handshake...",
+                                                        )
+                                                        .color(blue),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        }
+                                        MicChannelStatus::NoLocalMic => {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        "✗ Connect or enable a microphone on your local PC first.",
+                                                    )
+                                                    .color(red),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        MicChannelStatus::Error(err) => {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("✗ {err}")).color(red),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        MicChannelStatus::Disabled => {
+                                            ui.label(
+                                                RichText::new(
+                                                    "○ Off — click Reconnect with Mic below.",
+                                                )
+                                                .weak(),
+                                            );
+                                        }
+                                    }
+                                    ui.end_row();
+                                });
+                        });
+
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Windows Server 2019/2022/2025 disables RDP microphone redirection by default. Click 'Auto-Enable on Remote Windows (Admin)' to set fDisableAudioCapture = 0, start Windows Audio services, and refresh Group Policy (approve UAC if prompted), then click 'Reconnect with Mic'.",
+                            )
+                            .weak()
+                            .small(),
+                        )
+                        .wrap(),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let fix_btn = egui::Button::new(
+                            RichText::new("Auto-Enable on Remote Windows (Admin)")
+                                .color(Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgb(0, 114, 206));
+                        if ui
+                            .add_enabled(is_connected && sid_opt.is_some(), fix_btn)
+                            .on_hover_text(
+                                "Opens elevated PowerShell on the remote PC, sets fDisableAudioCapture = 0, starts Audiosrv, and runs gpupdate /force",
+                            )
+                            .clicked()
+                        {
+                            do_auto_fix = sid_opt;
+                        }
+
+                        if ui
+                            .add_enabled(
+                                sid_opt.is_some(),
+                                egui::Button::new("Reconnect with Mic"),
+                            )
+                            .on_hover_text(
+                                "Enables Microphone Passthrough on this profile and reconnects immediately",
+                            )
+                            .clicked()
+                        {
+                            do_reconnect_with_mic = sid_opt;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                is_connected && sid_opt.is_some(),
+                                egui::Button::new("Open Remote Sound Settings"),
+                            )
+                            .on_hover_text("Opens System → Sound on the remote Windows desktop")
+                            .clicked()
+                        {
+                            do_open_sound = sid_opt;
+                        }
+                        if ui
+                            .button("Copy PowerShell Fix")
+                            .on_hover_text("Copy the Admin PowerShell command to your clipboard")
+                            .clicked()
+                        {
+                            do_copy_ps = true;
+                        }
+                        if ui
+                            .button("↻ Re-scan Local Mics")
+                            .on_hover_text("Re-detect microphones plugged into this computer")
+                            .clicked()
+                        {
+                            do_rescan = true;
+                        }
+                    });
+                });
+
+            if let Some(sid) = do_auto_fix {
+                self.show_mic_modal = false;
+                let macro_body = remote_mic_fix_macro();
+                self.run_snippet_for_session(ctx, sid, &macro_body);
+                self.show_toast(
+                    ctx,
+                    true,
+                    "Running Admin mic setup on remote Windows — approve UAC if prompted, then click Reconnect with Mic.",
+                );
+            } else if let Some(sid) = do_open_sound {
+                self.show_mic_modal = false;
+                self.run_snippet_for_session(ctx, sid, REMOTE_OPEN_SOUND_SETTINGS_MACRO);
+            } else if let Some(sid) = do_reconnect_with_mic {
+                self.show_mic_modal = false;
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                    session.profile.local_resources.audio_recording = true;
+                    let pid = session.profile.id;
+                    if let Some(saved) = self.store.profiles.iter_mut().find(|p| p.id == pid) {
+                        saved.local_resources.audio_recording = true;
+                    }
+                    if self.launcher.draft.id == pid {
+                        self.launcher.draft.local_resources.audio_recording = true;
+                    }
+                    if !self.public_mode {
+                        let _ = self.store.save_default();
+                    }
+                }
+                self.reconnect_session_in_place(ctx, sid, 0, true);
+                self.show_toast(ctx, true, "Reconnecting with Microphone Passthrough ON...");
+            } else if do_copy_ps {
+                match arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.set_text(REMOTE_MIC_FIX_POWERSHELL.to_owned()))
+                {
+                    Ok(()) => {
+                        self.show_toast(ctx, true, "Copied Admin PowerShell mic fix to clipboard.")
+                    }
+                    Err(err) => self.show_toast(ctx, false, format!("Clipboard error: {err}")),
+                }
+            } else if do_rescan {
+                let (ins, outs) = list_local_audio_devices();
+                let count = ins.len();
+                let first_mic = ins.first().cloned();
+                self.launcher.audio_input_devices = ins;
+                self.launcher.audio_output_devices = outs;
+                if let Some(sid) = active_sid
+                    && let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid)
+                    && let Ok(mut st) = session.shared.lock()
+                {
+                    st.local_mic_name = first_mic;
+                }
+                self.show_toast(
+                    ctx,
+                    count > 0,
+                    if count > 0 {
+                        format!("Detected {count} local microphone(s).")
+                    } else {
+                        "No local microphones detected — check your Windows audio input settings."
+                            .to_owned()
+                    },
+                );
+            }
+
+            if !open {
+                self.show_mic_modal = false;
+            }
+        }
+
         // Confirmation Warning Modal for "Clear All Stored Data"
         if self.show_clear_data_confirm {
             let mut open = true;
@@ -3942,6 +4450,7 @@ impl RustopApp {
             TypeClipboard(Uuid),
             RunSnippet(Uuid, String),
             ToggleMicrophone(Uuid),
+            OpenMicModal,
             OpenSnippetsManager,
             OpenVaultModal,
             HideToTray,
@@ -4134,6 +4643,13 @@ impl RustopApp {
                 subtitle: "MS-RDPEAI local mic into remote Windows".to_owned(),
                 search_haystack: "microphone mic audio voice passthrough record".to_owned(),
                 cmd: QuickCmd::ToggleMicrophone(sid),
+            });
+            entries.push(QuickEntry {
+                badge: "AUDIO",
+                title: "Check / Setup Remote Microphone...".to_owned(),
+                subtitle: "Verify local & remote AUDIO_INPUT channel or auto-enable on Windows Server".to_owned(),
+                search_haystack: "microphone mic check setup fix audio input recording windows server diagnostics".to_owned(),
+                cmd: QuickCmd::OpenMicModal,
             });
             entries.push(QuickEntry {
                 badge: "ACTION",
@@ -4443,6 +4959,7 @@ impl RustopApp {
                 QuickCmd::TypeClipboard(sid) => self.type_clipboard_for_session(ctx, sid),
                 QuickCmd::RunSnippet(sid, body) => self.run_snippet_for_session(ctx, sid, &body),
                 QuickCmd::ToggleMicrophone(sid) => self.toggle_microphone_for_session(ctx, sid),
+                QuickCmd::OpenMicModal => self.open_mic_modal(),
                 QuickCmd::OpenSnippetsManager => self.show_snippets_modal = true,
                 QuickCmd::OpenVaultModal => {
                     self.show_vault_modal = true;
@@ -4579,8 +5096,9 @@ impl eframe::App for RustopApp {
             }
         }
 
-        // Drive WireGuard-aware automatic reconnect for any dropped live session tabs
+        // Drive WireGuard-aware automatic reconnect & post-connect microphone status check
         self.poll_session_auto_reconnect(&ctx);
+        self.poll_mic_status(&ctx);
 
         while let Ok(res) = self.ping_rx.try_recv() {
             self.launcher.ping_status = Some(res);
@@ -4774,6 +5292,7 @@ impl eframe::App for RustopApp {
                         || self.show_lock_settings_modal
                         || self.show_snippets_modal
                         || self.show_vault_modal
+                        || self.show_mic_modal
                         || self.show_trusted_certs_modal
                         || self.show_clear_data_confirm
                         || self.show_quick_switch;
@@ -4914,6 +5433,9 @@ impl eframe::App for RustopApp {
                         }
                         ViewerAction::ToggleMicrophone => {
                             self.toggle_microphone_for_session(&ctx, sid);
+                        }
+                        ViewerAction::OpenMicDiagnostics => {
+                            self.open_mic_modal();
                         }
                         ViewerAction::LockApp => {
                             self.trigger_lock(&ctx, false);

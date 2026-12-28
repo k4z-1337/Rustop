@@ -73,7 +73,11 @@ fn init_logging() {
         .unwrap_or_else(|_| EnvFilter::new("warn,rustop=info"));
 
     let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(tracing_subscriber::fmt::layer().compact())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .compact()
+                .with_filter(filter),
+        )
+        .with(rustop::session::audio_input_monitor_layer())
         .try_init();
 }

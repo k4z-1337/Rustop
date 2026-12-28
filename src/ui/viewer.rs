@@ -14,7 +14,8 @@ use crate::keymap::{
 };
 use crate::profile::{KeyboardHookMode, ScalingMode};
 use crate::session::{
-    ActiveSession, CachedCursorState, RemotePointer, SessionState, decoded_pointer_to_cursor_image,
+    ActiveSession, CachedCursorState, MicChannelStatus, RemotePointer, SessionState,
+    decoded_pointer_to_cursor_image,
 };
 use crate::snippets::CommandSnippet;
 use crate::win_hook::{HookCaptureMode, HookKeyEvent, SystemKeyboardHook};
@@ -42,6 +43,7 @@ pub enum ViewerAction {
     RunSnippet(String),
     OpenSnippetsManager,
     ToggleMicrophone,
+    OpenMicDiagnostics,
     LockApp,
     DropFiles(Vec<PathBuf>),
 }
@@ -79,7 +81,7 @@ pub fn show_session_viewer(
     }
 
     // Snapshot lightweight shared metadata & upload GPU texture / hardware cursor only when changed
-    let (state, fb_w, fb_h, telemetry, logs_snapshot) = {
+    let (state, fb_w, fb_h, telemetry, mic_status, connected_at, logs_snapshot) = {
         let st = session.shared.lock().unwrap_or_else(|e| e.into_inner());
         let needs_upload = st.frame_generation != session.last_uploaded_gen
             && st.width > 0
@@ -134,6 +136,8 @@ pub fn show_session_viewer(
             st.width,
             st.height,
             st.telemetry.clone(),
+            st.mic_status.clone(),
+            st.connected_at,
             logs,
         )
     };
@@ -161,18 +165,14 @@ pub fn show_session_viewer(
                     }
                     ui.separator();
                     ui.label(format!(
-                        "TLS: {}  |  Kerberos: {}  |  Mic: {}  |  Frames: {}",
+                        "TLS: {}  |  Kerberos: {}  |  {}  |  Frames: {}",
                         if telemetry.tls_active { "Yes" } else { "No" },
                         if telemetry.kerberos_active {
                             "Yes"
                         } else {
                             "No"
                         },
-                        if session.profile.local_resources.audio_recording {
-                            "ON"
-                        } else {
-                            "Off"
-                        },
+                        mic_status.short_label(),
                         telemetry.frames_received
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -283,6 +283,8 @@ pub fn show_session_viewer(
                     session,
                     &state,
                     &telemetry,
+                    &mic_status,
+                    connected_at,
                     is_fullscreen,
                     show_diagnostics,
                     protect_from_capture,
@@ -695,6 +697,8 @@ fn render_flat_connection_bar(
     session: &mut ActiveSession,
     state: &SessionState,
     telemetry: &crate::session::SessionTelemetry,
+    mic_status: &MicChannelStatus,
+    connected_at: Option<Instant>,
     is_fullscreen: bool,
     show_diagnostics: &mut bool,
     protect_from_capture: bool,
@@ -994,6 +998,49 @@ fn render_flat_connection_bar(
                                 }
                             }
 
+                            // Live subtle Mic attention pill in fullscreen ONLY if mic is ON and needs attention
+                            let mic_needs_attention = session.profile.local_resources.audio_recording
+                                && match mic_status {
+                                    MicChannelStatus::NoLocalMic | MicChannelStatus::Error(_) => true,
+                                    MicChannelStatus::Requested => {
+                                        *state == SessionState::Connected
+                                            && connected_at
+                                                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+                                    }
+                                    _ => false,
+                                };
+                            if mic_needs_attention {
+                                let (pill_txt, pill_bg) = match mic_status {
+                                    MicChannelStatus::NoLocalMic => {
+                                        ("No Mic", Color32::from_rgb(185, 52, 52))
+                                    }
+                                    MicChannelStatus::Error(_) => {
+                                        ("Mic !", Color32::from_rgb(185, 52, 52))
+                                    }
+                                    _ => ("Mic ?", Color32::from_rgb(186, 126, 28)),
+                                };
+                                let mic_pill = egui::Button::new(
+                                    RichText::new(pill_txt)
+                                        .color(Color32::WHITE)
+                                        .strong()
+                                        .size(11.0),
+                                )
+                                .fill(pill_bg)
+                                .min_size(Vec2::new(48.0, 20.0));
+                                let mic_resp = ui.add(mic_pill).on_hover_text(
+                                    "Remote Windows has not opened the microphone channel yet — click to check / auto-enable",
+                                );
+                                if mic_resp.hovered()
+                                    || mic_resp.clicked()
+                                    || mic_resp.is_pointer_button_down_on()
+                                {
+                                    over_control_button = true;
+                                }
+                                if mic_resp.clicked() {
+                                    actions.push(ViewerAction::OpenMicDiagnostics);
+                                }
+                            }
+
                             // 4. Compact Tools / Keys Menu (▾)
                             let default_visuals = ui.visuals().clone();
                             ui.scope(|ui| {
@@ -1105,6 +1152,16 @@ fn render_flat_connection_bar(
                                                 .clicked()
                                             {
                                                 actions.push(ViewerAction::ToggleMicrophone);
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button(format!(
+                                                    "Check / Setup Remote Microphone ({})...",
+                                                    mic_status.short_label()
+                                                ))
+                                                .clicked()
+                                            {
+                                                actions.push(ViewerAction::OpenMicDiagnostics);
                                                 ui.close();
                                             }
                                             if lock_configured
