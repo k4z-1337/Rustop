@@ -1,6 +1,6 @@
 [package]
 name = "rustop"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 rust-version = "1.95"
 description = "Rustop — Fast, modern, cross-platform Remote Desktop (RDP) client with classic mstsc.exe parity"
@@ -74,14 +74,21 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 boringtun = "0.7.1"
+socket2 = "0.6"
 smoltcp = { version = "0.14.0", default-features = false, features = [
     "std",
     "alloc",
     "medium-ip",
     "proto-ipv4",
+    "proto-ipv4-fragmentation",
     "proto-ipv6",
     "socket-tcp",
+    "socket-tcp-cubic",
     "socket-dns",
+    "assembler-max-segment-count-32",
+    "fragmentation-buffer-size-4096",
+    "reassembly-buffer-size-4096",
+    "reassembly-buffer-count-4",
     "dns-max-server-count-4",
 ] }
 base64 = "0.22"

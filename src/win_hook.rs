@@ -153,8 +153,11 @@ mod platform {
         let should_intercept = if released {
             INTERCEPTED_VK[vk_idx].swap(false, Ordering::Relaxed)
         } else {
-            // Clipboard shortcuts intercepted in both ClipboardKeysOnly (1) and FullRemoteShortcuts (2)
-            // so `egui-winit` never swallows file/rich clipboard Ctrl+V or intercepts Ctrl+C/X.
+            // Clipboard shortcuts AND plain/Ctrl/Shift Tab are intercepted in both
+            // ClipboardKeysOnly (windowed) and FullRemoteShortcuts (fullscreen / OnRemoteComputer)
+            // so `egui` NEVER steals Tab to cycle host toolbar focus and `egui-winit` never
+            // swallows file/rich clipboard Ctrl+V or intercepts Ctrl+C/X.
+            let is_tab_for_remote = !alt && !win_held && vk == VK_TAB.0;
             let is_clipboard_combo =
                 (ctrl && !alt && !win_held && (vk == VK_C.0 || vk == VK_V.0 || vk == VK_X.0))
                     || (ctrl && !alt && !shift && !win_held && vk == VK_INSERT.0)
@@ -176,7 +179,7 @@ mod platform {
                     || (alt && !ctrl && vk == VK_SPACE.0)
                     || vk == VK_SNAPSHOT.0);
 
-            if is_clipboard_combo || is_remote_os_combo {
+            if is_tab_for_remote || is_clipboard_combo || is_remote_os_combo {
                 if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
                     HOOK_WIN_HELD.store(true, Ordering::Relaxed);
                 }

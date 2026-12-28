@@ -24,7 +24,7 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
     DnsQueryType, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tracing::{debug, info, trace, warn};
@@ -32,7 +32,10 @@ use tracing::{debug, info, trace, warn};
 use crate::profile::WireGuardSettings;
 
 const WG_OVERHEAD_BYTES: usize = 148;
-const TCP_SOCKET_BUF_SIZE: usize = 256 * 1024;
+const TCP_SOCKET_BUF_SIZE: usize = 512 * 1024;
+const LOCAL_TX_HIGH_WATER: usize = 512 * 1024;
+const UDP_SOCKET_BUF_SIZE: usize = 2 * 1024 * 1024;
+const MAX_UDP_BATCH: usize = 64;
 static NEXT_EPHEMERAL_PORT: AtomicU16 = AtomicU16::new(49_152);
 static NEXT_TUNN_INDEX: AtomicU32 = AtomicU32::new(1);
 
@@ -169,7 +172,10 @@ pub fn parse_wireguard_conf(
                 }
                 "mtu" => {
                     if let Ok(m) = val.parse::<u16>() {
-                        mtu = Some(m.clamp(576, 1500));
+                        // Cap imported MTU at 1280 (RFC 8200 universal safe WireGuard MTU) to
+                        // prevent Path-MTU blackhole freezes on PPPoE/Wi-Fi/CGNAT links during
+                        // full-size RDP bitmap bursts. Users can still raise MTU in the UI if needed.
+                        mtu = Some(m.clamp(576, 1280));
                     }
                 }
                 _ => {}
@@ -421,6 +427,7 @@ impl Device for VirtualIpDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
+        caps.max_burst_size = Some(32);
         caps.checksum = ChecksumCapabilities::default();
         caps
     }
@@ -437,6 +444,8 @@ struct WgStack {
     has_ipv4: bool,
     has_ipv6: bool,
     start_instant: Instant,
+    enc_buf: Vec<u8>,
+    dec_buf: Vec<u8>,
 }
 
 impl WgStack {
@@ -446,9 +455,12 @@ impl WgStack {
 
     /// Encrypts and transmits all queued outgoing IP packets from `smoltcp` over UDP.
     async fn flush_tx_to_udp(&mut self) -> Result<()> {
-        let mut wg_buf = vec![0u8; self.device.mtu + WG_OVERHEAD_BYTES + 64];
         while let Some(ip_pkt) = self.device.tx_queue.pop_front() {
-            match self.tunn.encapsulate(&ip_pkt, &mut wg_buf) {
+            let needed = ip_pkt.len() + WG_OVERHEAD_BYTES + 64;
+            if self.enc_buf.len() < needed {
+                self.enc_buf.resize(needed, 0);
+            }
+            match self.tunn.encapsulate(&ip_pkt, &mut self.enc_buf) {
                 TunnResult::WriteToNetwork(packet) => {
                     self.udp
                         .send(packet)
@@ -468,20 +480,22 @@ impl WgStack {
     /// Feeds one received UDP datagram into `boringtun`, sends any response/queued packets,
     /// and pushes decrypted IP packets into `smoltcp`'s RX queue.
     async fn handle_incoming_udp(&mut self, datagram: &[u8]) -> Result<()> {
-        let mut dec_buf = vec![0u8; self.device.mtu + WG_OVERHEAD_BYTES + 256];
+        let needed = datagram.len().max(self.device.mtu) + WG_OVERHEAD_BYTES + 256;
+        if self.dec_buf.len() < needed {
+            self.dec_buf.resize(needed, 0);
+        }
         match self
             .tunn
-            .decapsulate(Some(self.peer_ip), datagram, &mut dec_buf)
+            .decapsulate(Some(self.peer_ip), datagram, &mut self.dec_buf)
         {
             TunnResult::WriteToNetwork(resp) => {
                 self.udp
                     .send(resp)
                     .await
                     .context("WireGuard UDP handshake/reply send failed")?;
-                // Drain any IP packets queued while waiting for the handshake!
+                // Drain any IP packets queued while waiting for a handshake/rekey!
                 loop {
-                    let mut drain_buf = vec![0u8; self.device.mtu + WG_OVERHEAD_BYTES + 256];
-                    match self.tunn.decapsulate(None, &[], &mut drain_buf) {
+                    match self.tunn.decapsulate(None, &[], &mut self.dec_buf) {
                         TunnResult::WriteToNetwork(pkt) => {
                             self.udp.send(pkt).await?;
                         }
@@ -507,8 +521,7 @@ impl WgStack {
 
     /// Runs `boringtun`'s periodic handshake/rekey/keepalive timers.
     async fn tick_wg_timers(&mut self) -> Result<()> {
-        let mut wg_buf = vec![0u8; self.device.mtu + WG_OVERHEAD_BYTES + 64];
-        match self.tunn.update_timers(&mut wg_buf) {
+        match self.tunn.update_timers(&mut self.enc_buf) {
             TunnResult::WriteToNetwork(pkt) => {
                 self.udp.send(pkt).await?;
             }
@@ -547,14 +560,30 @@ impl WgStack {
             anyhow!("No IP addresses found for WireGuard endpoint '{ep_host}:{ep_port}'")
         })?;
 
-        let bind_addr = if endpoint_addr.is_ipv6() {
-            "[::]:0"
+        let domain = if endpoint_addr.is_ipv6() {
+            socket2::Domain::IPV6
         } else {
-            "0.0.0.0:0"
+            socket2::Domain::IPV4
         };
-        let udp = UdpSocket::bind(bind_addr)
-            .await
+        let sock2 =
+            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+                .context("Failed to create UDP socket for WireGuard")?;
+        let _ = sock2.set_recv_buffer_size(UDP_SOCKET_BUF_SIZE);
+        let _ = sock2.set_send_buffer_size(UDP_SOCKET_BUF_SIZE);
+        sock2
+            .set_nonblocking(true)
+            .context("Failed to set WireGuard UDP socket non-blocking")?;
+        let bind_sa: SocketAddr = if endpoint_addr.is_ipv6() {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
+        sock2
+            .bind(&bind_sa.into())
             .context("Failed to bind local UDP socket for WireGuard")?;
+        let std_udp: std::net::UdpSocket = sock2.into();
+        let udp = UdpSocket::from_std(std_udp)
+            .context("Failed to register WireGuard UDP socket on Tokio runtime")?;
         udp.connect(endpoint_addr).await.with_context(|| {
             format!("Failed to connect UDP socket to WireGuard endpoint {endpoint_addr}")
         })?;
@@ -615,6 +644,7 @@ impl WgStack {
                 .add_default_ipv6_route(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
         }
 
+        let buf_cap = mtu + WG_OVERHEAD_BYTES + 512;
         let mut stack = Self {
             udp,
             peer_ip: endpoint_addr.ip(),
@@ -624,6 +654,8 @@ impl WgStack {
             has_ipv4,
             has_ipv6,
             start_instant,
+            enc_buf: vec![0u8; buf_cap],
+            dec_buf: vec![0u8; buf_cap],
         };
 
         // Initiate WireGuard Noise IK handshake immediately & verify peer replies!
@@ -894,6 +926,10 @@ pub async fn probe_wireguard_tunnel(
 
 /// Bridges one local loopback TCP socket (`IronRDP`) bidirectionally over a live userspace
 /// WireGuard + `smoltcp` TCP tunnel to `(target_host, target_port)`.
+///
+/// Uses strictly non-blocking full-duplex I/O (`try_read` / `try_write` + `readable()` /
+/// `writable()`) so bursts in either direction can NEVER deadlock the WireGuard UDP pump,
+/// TCP ACKs, or BoringTun key-rotation timers.
 async fn bridge_tcp_over_wireguard(
     local_stream: &mut TcpStream,
     wg: WireGuardSettings,
@@ -914,6 +950,10 @@ async fn bridge_tcp_over_wireguard(
         tcp::SocketBuffer::new(vec![0u8; TCP_SOCKET_BUF_SIZE]),
     );
     tcp_sock.set_nagle_enabled(false);
+    // CUBIC congestion control + immediate ACKs prevent UDP bursts from overflowing router/peer
+    // buffers while keeping RDP throughput smooth even over lossy real-world internet links!
+    tcp_sock.set_congestion_control(tcp::CongestionControl::Cubic);
+    tcp_sock.set_ack_delay(None);
     tcp_sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(15)));
     let tcp_handle = sockets.add(tcp_sock);
 
@@ -933,70 +973,102 @@ async fn bridge_tcp_over_wireguard(
     let mut local_eof = false;
 
     let mut udp_in_buf = vec![0u8; 65_536];
-    let mut local_in_buf = vec![0u8; 32 * 1024];
-    let mut pending_to_wg: Vec<u8> = Vec::new();
-    let mut pending_offset: usize = 0;
+    let mut local_in_buf = vec![0u8; 64 * 1024];
     let mut wg_out_chunk = vec![0u8; 64 * 1024];
-    let mut last_wg_timer = Instant::now();
+
+    // Non-blocking outbound buffers in both directions (zero chance of full-duplex deadlock!)
+    let mut pending_to_wg: Vec<u8> = Vec::new();
+    let mut pending_to_wg_off: usize = 0;
+    let mut pending_to_local: VecDeque<u8> = VecDeque::with_capacity(64 * 1024);
+
+    // Independent 250ms WireGuard timer tick so keepalives & 120s Noise rekeys never starve
+    let mut wg_timer = tokio::time::interval(Duration::from_millis(250));
+    wg_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut zero_delay_bursts: u8 = 0;
 
     loop {
-        // 1. Poll smoltcp state machine and push any generated IP packets into WireGuard UDP
+        // 1. Poll smoltcp state machine and push all generated IP packets into WireGuard UDP
         let now = stack.smol_now();
         stack.iface.poll(now, &mut stack.device, &mut sockets);
         stack.flush_tx_to_udp().await?;
 
-        // 2. Drain decrypted RDP bytes from smoltcp TCP socket -> local IronRDP loopback socket
-        let mut to_local_len = 0usize;
-        {
+        // 2. Drain decrypted RDP bytes from smoltcp -> non-blocking `pending_to_local` queue
+        let mut drained_from_wg = false;
+        while pending_to_local.len() < LOCAL_TX_HIGH_WATER {
             let sock = sockets.get_mut::<tcp::Socket>(tcp_handle);
             if sock.state() == TcpState::Established {
                 ever_established = true;
             }
-            if sock.can_recv()
-                && let Ok(n) = sock.recv_slice(&mut wg_out_chunk)
-            {
-                to_local_len = n;
-            }
-        }
-        if to_local_len > 0 {
-            if local_stream
-                .write_all(&wg_out_chunk[..to_local_len])
-                .await
-                .is_err()
-            {
+            if !sock.can_recv() {
                 break;
             }
-            // Immediately re-poll smoltcp to send TCP window update / ACK right away
-            let now_ack = stack.smol_now();
-            stack.iface.poll(now_ack, &mut stack.device, &mut sockets);
-            stack.flush_tx_to_udp().await?;
+            match sock.recv_slice(&mut wg_out_chunk) {
+                Ok(n) if n > 0 => {
+                    pending_to_local.extend(&wg_out_chunk[..n]);
+                    drained_from_wg = true;
+                }
+                _ => break,
+            }
         }
 
-        // 3. Flush any pending local IronRDP bytes into smoltcp TCP socket
-        if pending_offset < pending_to_wg.len() {
-            let sock = sockets.get_mut::<tcp::Socket>(tcp_handle);
-            if sock.can_send()
-                && let Ok(sent) = sock.send_slice(&pending_to_wg[pending_offset..])
-            {
-                pending_offset += sent;
-                if pending_offset >= pending_to_wg.len() {
-                    pending_to_wg.clear();
-                    pending_offset = 0;
+        // 3. Non-blocking write of `pending_to_local` -> IronRDP loopback socket (NEVER awaits!)
+        let mut local_write_closed = false;
+        while !pending_to_local.is_empty() {
+            let (front, _) = pending_to_local.as_slices();
+            if front.is_empty() {
+                pending_to_local.make_contiguous();
+                continue;
+            }
+            match local_stream.try_write(front) {
+                Ok(0) => {
+                    local_write_closed = true;
+                    break;
+                }
+                Ok(n) => {
+                    pending_to_local.drain(..n);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    break;
+                }
+                Err(_) => {
+                    local_write_closed = true;
+                    break;
                 }
             }
-            let now_tx = stack.smol_now();
-            stack.iface.poll(now_tx, &mut stack.device, &mut sockets);
+        }
+        if local_write_closed {
+            break;
+        }
+
+        // 4. Flush any pending local IronRDP bytes -> smoltcp TCP socket
+        let mut fed_to_wg = false;
+        if pending_to_wg_off < pending_to_wg.len() {
+            let sock = sockets.get_mut::<tcp::Socket>(tcp_handle);
+            if sock.can_send()
+                && let Ok(sent) = sock.send_slice(&pending_to_wg[pending_to_wg_off..])
+                && sent > 0
+            {
+                pending_to_wg_off += sent;
+                fed_to_wg = true;
+                if pending_to_wg_off >= pending_to_wg.len() {
+                    pending_to_wg.clear();
+                    pending_to_wg_off = 0;
+                }
+            }
+        }
+
+        // Re-poll smoltcp right away whenever RX window opened or TX bytes were queued
+        if drained_from_wg || fed_to_wg {
+            let now2 = stack.smol_now();
+            stack.iface.poll(now2, &mut stack.device, &mut sockets);
             stack.flush_tx_to_udp().await?;
         }
 
-        // 4. Inspect TCP connection lifecycle
-        let (tcp_state, can_send_now, can_recv_now) = {
+        // 5. Inspect TCP connection lifecycle
+        let (tcp_state, can_send_now) = {
             let sock = sockets.get::<tcp::Socket>(tcp_handle);
-            (sock.state(), sock.can_send(), sock.can_recv())
+            (sock.state(), sock.can_send())
         };
-        if can_recv_now {
-            continue;
-        }
         match tcp_state {
             TcpState::Closed | TcpState::TimeWait => {
                 if !ever_established {
@@ -1004,9 +1076,11 @@ async fn bridge_tcp_over_wireguard(
                         "Remote host {target_ip}:{target_port} refused or closed the connection over WireGuard."
                     );
                 }
-                break;
+                if pending_to_local.is_empty() {
+                    break;
+                }
             }
-            TcpState::CloseWait => {
+            TcpState::CloseWait if pending_to_local.is_empty() => {
                 let _ = local_stream.shutdown().await;
                 break;
             }
@@ -1017,48 +1091,77 @@ async fn bridge_tcp_over_wireguard(
             bail!("Timed out connecting to {target_ip}:{target_port} over WireGuard tunnel.");
         }
 
-        if last_wg_timer.elapsed() >= Duration::from_millis(250) {
-            last_wg_timer = Instant::now();
-            stack.tick_wg_timers().await?;
-        }
-
         // Compute optimal next wake delay from smoltcp timers (zero busy spinning!)
-        let smol_delay = stack
-            .iface
-            .poll_delay(stack.smol_now(), &sockets)
+        let raw_delay = stack.iface.poll_delay(stack.smol_now(), &sockets);
+        if raw_delay == Some(smoltcp::time::Duration::ZERO) && zero_delay_bursts < 8 {
+            zero_delay_bursts += 1;
+            tokio::task::yield_now().await;
+            continue;
+        }
+        zero_delay_bursts = 0;
+        let smol_delay = raw_delay
             .map(|d| Duration::from_millis(d.total_millis().max(1)))
             .unwrap_or(Duration::from_millis(100))
             .min(Duration::from_millis(150));
 
-        let read_local_enabled =
-            !local_eof && ever_established && can_send_now && pending_offset >= pending_to_wg.len();
+        let want_write_local = !pending_to_local.is_empty();
+        let want_read_local = !local_eof
+            && ever_established
+            && can_send_now
+            && pending_to_wg_off >= pending_to_wg.len();
 
         tokio::select! {
+            biased;
             _ = &mut shutdown_rx => {
                 break;
             }
+            // Always prioritize draining incoming WireGuard UDP bursts so OS recv buffers never drop!
             recv_res = stack.udp.recv(&mut udp_in_buf) => {
                 let n = recv_res.context("WireGuard UDP receive error")?;
                 stack.handle_incoming_udp(&udp_in_buf[..n]).await?;
-            }
-            read_res = local_stream.read(&mut local_in_buf), if read_local_enabled => {
-                match read_res {
-                    Ok(0) => {
-                        local_eof = true;
-                        sockets.get_mut::<tcp::Socket>(tcp_handle).close();
+                // Batch-drain up to MAX_UDP_BATCH immediately-ready UDP packets in one turn
+                for _ in 1..MAX_UDP_BATCH {
+                    match stack.udp.try_recv(&mut udp_in_buf) {
+                        Ok(m) => {
+                            stack.handle_incoming_udp(&udp_in_buf[..m]).await?;
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(err) => return Err(err).context("WireGuard UDP batch receive error"),
                     }
-                    Ok(n) => {
-                        let sock = sockets.get_mut::<tcp::Socket>(tcp_handle);
-                        if let Ok(sent) = sock.send_slice(&local_in_buf[..n]) {
-                            if sent < n {
-                                pending_to_wg.clear();
-                                pending_to_wg.extend_from_slice(&local_in_buf[sent..n]);
-                                pending_offset = 0;
+                }
+            }
+            write_ready = local_stream.writable(), if want_write_local => {
+                if write_ready.is_err() {
+                    break;
+                }
+            }
+            read_ready = local_stream.readable(), if want_read_local => {
+                match read_ready {
+                    Ok(()) => {
+                        match local_stream.try_read(&mut local_in_buf) {
+                            Ok(0) => {
+                                local_eof = true;
+                                sockets.get_mut::<tcp::Socket>(tcp_handle).close();
                             }
-                        } else {
-                            pending_to_wg.clear();
-                            pending_to_wg.extend_from_slice(&local_in_buf[..n]);
-                            pending_offset = 0;
+                            Ok(n) => {
+                                let sock = sockets.get_mut::<tcp::Socket>(tcp_handle);
+                                if let Ok(sent) = sock.send_slice(&local_in_buf[..n]) {
+                                    if sent < n {
+                                        pending_to_wg.clear();
+                                        pending_to_wg.extend_from_slice(&local_in_buf[sent..n]);
+                                        pending_to_wg_off = 0;
+                                    }
+                                } else {
+                                    pending_to_wg.clear();
+                                    pending_to_wg.extend_from_slice(&local_in_buf[..n]);
+                                    pending_to_wg_off = 0;
+                                }
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(_) => {
+                                local_eof = true;
+                                sockets.get_mut::<tcp::Socket>(tcp_handle).close();
+                            }
                         }
                     }
                     Err(_) => {
@@ -1066,6 +1169,9 @@ async fn bridge_tcp_over_wireguard(
                         sockets.get_mut::<tcp::Socket>(tcp_handle).close();
                     }
                 }
+            }
+            _ = wg_timer.tick() => {
+                stack.tick_wg_timers().await?;
             }
             _ = tokio::time::sleep(smol_delay) => {}
         }
@@ -1207,6 +1313,7 @@ impl Drop for LocalWireGuardTunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn parses_standard_wireguard_conf_with_comments_ipv4_ipv6_and_psk() {
@@ -1244,7 +1351,7 @@ mod tests {
             vec!["10.66.0.2/32", "fc00:bbbb:bbbb:bb01::2/128"]
         );
         assert_eq!(parsed.settings.dns, vec!["10.64.0.1", "1.1.1.1"]);
-        assert_eq!(parsed.settings.mtu, 1380);
+        assert_eq!(parsed.settings.mtu, 1280);
         assert_eq!(parsed.settings.peer_public_key, pub_b64);
         assert_eq!(parsed.settings.endpoint, "vpn.example.net:51820");
         assert_eq!(parsed.settings.persistent_keepalive, 20);
@@ -1265,5 +1372,211 @@ mod tests {
             "[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {pub_b64}\n"
         );
         assert!(parse_wireguard_conf(&missing_ep, None).is_err());
+    }
+
+    #[test]
+    fn high_throughput_bidirectional_stream_never_stalls_over_wireguard() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Spawn a pure-Rust WireGuard peer echo server echoing every byte back inside 10.98.0.1:4444
+            let client_priv = [0x41u8; 32];
+            let client_pub = *PublicKey::from(&StaticSecret::from(client_priv)).as_bytes();
+            let server_priv = [0x52u8; 32];
+            let server_pub = *PublicKey::from(&StaticSecret::from(server_priv)).as_bytes();
+
+            let srv_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let srv_udp_addr = srv_udp.local_addr().unwrap();
+            let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+            tokio::spawn(async move {
+                let mut tunn = Tunn::new(
+                    StaticSecret::from(server_priv),
+                    PublicKey::from(client_pub),
+                    None,
+                    None,
+                    200,
+                    None,
+                );
+                let mut dev = VirtualIpDevice::new(1280);
+                let start = Instant::now();
+                let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
+                cfg.random_seed = 0xBEEF_1234;
+                let mut iface = Interface::new(cfg, &mut dev, SmolInstant::from_millis(0));
+                iface.update_ip_addrs(|a| {
+                    let _ = a.push(IpCidr::Ipv4(Ipv4Cidr::new(
+                        Ipv4Address::new(10, 98, 0, 1),
+                        24,
+                    )));
+                });
+                let _ = iface
+                    .routes_mut()
+                    .add_default_ipv4_route(Ipv4Address::new(0, 0, 0, 1));
+
+                let mut sockets = SocketSet::new(vec![]);
+                let mut sock = tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
+                    tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
+                );
+                sock.set_nagle_enabled(false);
+                sock.set_congestion_control(tcp::CongestionControl::Cubic);
+                sock.set_ack_delay(None);
+                sock.listen(4444).unwrap();
+                let h = sockets.add(sock);
+
+                let mut peer_addr: Option<SocketAddr> = None;
+                let mut udp_buf = vec![0u8; 65_536];
+                let mut enc = vec![0u8; 4096];
+                let mut dec = vec![0u8; 4096];
+                let mut echo_q: VecDeque<u8> = VecDeque::new();
+                let mut tmp = vec![0u8; 64 * 1024];
+
+                loop {
+                    let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+                    iface.poll(now, &mut dev, &mut sockets);
+                    {
+                        let s = sockets.get_mut::<tcp::Socket>(h);
+                        while s.can_recv() && echo_q.len() < 512 * 1024 {
+                            match s.recv_slice(&mut tmp) {
+                                Ok(n) if n > 0 => echo_q.extend(&tmp[..n]),
+                                _ => break,
+                            }
+                        }
+                        while s.can_send() && !echo_q.is_empty() {
+                            let (front, _) = echo_q.as_slices();
+                            if front.is_empty() {
+                                echo_q.make_contiguous();
+                                continue;
+                            }
+                            match s.send_slice(front) {
+                                Ok(n) if n > 0 => {
+                                    echo_q.drain(..n);
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    let now2 = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+                    iface.poll(now2, &mut dev, &mut sockets);
+                    if let Some(peer) = peer_addr {
+                        while let Some(ip) = dev.tx_queue.pop_front() {
+                            if let TunnResult::WriteToNetwork(p) = tunn.encapsulate(&ip, &mut enc) {
+                                let _ = srv_udp.send_to(p, peer).await;
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        res = srv_udp.recv_from(&mut udp_buf) => {
+                            if let Ok((n, from)) = res {
+                                peer_addr = Some(from);
+                                match tunn.decapsulate(Some(from.ip()), &udp_buf[..n], &mut dec) {
+                                    TunnResult::WriteToNetwork(r) => {
+                                        let _ = srv_udp.send_to(r, from).await;
+                                        while let TunnResult::WriteToNetwork(q) =
+                                            tunn.decapsulate(None, &[], &mut dec)
+                                        {
+                                            let _ = srv_udp.send_to(q, from).await;
+                                        }
+                                    }
+                                    TunnResult::WriteToTunnelV4(ip, _)
+                                    | TunnResult::WriteToTunnelV6(ip, _) => {
+                                        dev.rx_queue.push_back(ip.to_vec());
+                                    }
+                                    _ => {}
+                                }
+                                for _ in 1..64 {
+                                    match srv_udp.try_recv_from(&mut udp_buf) {
+                                        Ok((m, f2)) => {
+                                            peer_addr = Some(f2);
+                                            if let TunnResult::WriteToTunnelV4(ip, _)
+                                                | TunnResult::WriteToTunnelV6(ip, _) =
+                                                tunn.decapsulate(Some(f2.ip()), &udp_buf[..m], &mut dec)
+                                            {
+                                                dev.rx_queue.push_back(ip.to_vec());
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                    }
+                }
+            });
+
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let conf = format!(
+                "[Interface]\nPrivateKey = {}\nAddress = 10.98.0.2/24\nMTU = 1280\n[Peer]\nPublicKey = {}\nEndpoint = {}\n",
+                b64.encode(client_priv),
+                b64.encode(server_pub),
+                srv_udp_addr
+            );
+            let parsed = parse_wireguard_conf(&conf, None).unwrap();
+            let tunnel = LocalWireGuardTunnel::start(
+                &tokio::runtime::Handle::current(),
+                parsed.settings,
+                parsed.secrets,
+                "10.98.0.1".into(),
+                4444,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+
+            // Blast 1.5 MB full-duplex simultaneously (read & write concurrently like high-FPS RDP!)
+            let stream = TcpStream::connect(tunnel.local_addr()).await.unwrap();
+            let (mut rd, mut wr) = stream.into_split();
+            let payload: Vec<u8> = (0..(1536 * 1024)).map(|i| (i % 251) as u8).collect();
+            let expected = payload.clone();
+
+            let written_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let read_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let w_cnt = Arc::clone(&written_cnt);
+            let r_cnt = Arc::clone(&read_cnt);
+
+            let writer = tokio::spawn(async move {
+                for chunk in payload.chunks(32 * 1024) {
+                    wr.write_all(chunk).await.unwrap();
+                    w_cnt.fetch_add(chunk.len(), Ordering::Relaxed);
+                }
+                wr.flush().await.unwrap();
+            });
+            let reader = tokio::spawn(async move {
+                let mut got = vec![0u8; expected.len()];
+                let mut off = 0;
+                while off < got.len() {
+                    let n = rd.read(&mut got[off..]).await.unwrap();
+                    assert!(n > 0, "unexpected EOF at {off}");
+                    off += n;
+                    r_cnt.store(off, Ordering::Relaxed);
+                }
+                assert_eq!(got, expected);
+            });
+
+            if tokio::time::timeout(Duration::from_secs(6), async {
+                writer.await.unwrap();
+                reader.await.unwrap();
+            })
+            .await
+            .is_err()
+            {
+                let err = tunnel.error_slot().lock().unwrap().clone();
+                panic!(
+                    "STALLED: written={} / {}, read={} / {}, wg_err={:?}",
+                    written_cnt.load(Ordering::Relaxed),
+                    1536 * 1024,
+                    read_cnt.load(Ordering::Relaxed),
+                    1536 * 1024,
+                    err
+                );
+            }
+
+            drop(tunnel);
+            let _ = stop_tx.send(());
+        });
     }
 }

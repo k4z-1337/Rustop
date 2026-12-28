@@ -40,6 +40,7 @@ pub fn show_session_viewer(
     show_diagnostics: &mut bool,
     protect_from_capture: bool,
     mask_addresses: bool,
+    external_modal_open: bool,
     kbd_hook: &SystemKeyboardHook,
 ) -> Vec<ViewerAction> {
     let mut actions = Vec::new();
@@ -210,11 +211,14 @@ pub fn show_session_viewer(
             };
 
             // Render remote framebuffer texture (scrollable in 1:1 mode, centered otherwise)
+            let canvas_id = ui.make_persistent_id(("rustop_rdp_canvas", session.id));
             let interact_rect = if session.scaling_mode == ScalingMode::NativeOneToOne {
                 let mut drawn_rect = canvas_rect;
                 egui::ScrollArea::both().show(ui, |ui| {
                     let (resp, painter) =
                         ui.allocate_painter(canvas_rect.size(), Sense::click_and_drag());
+                    let _canvas_focus_resp =
+                        ui.interact(resp.rect, canvas_id, Sense::click_and_drag());
                     drawn_rect = resp.rect;
                     if let Some(tex) = &session.texture {
                         painter.image(
@@ -227,7 +231,8 @@ pub fn show_session_viewer(
                 });
                 drawn_rect
             } else {
-                let _resp = ui.allocate_rect(panel_rect, Sense::click_and_drag());
+                let _canvas_focus_resp =
+                    ui.interact(panel_rect, canvas_id, Sense::click_and_drag());
                 if let Some(tex) = &session.texture {
                     ui.painter().image(
                         tex.id(),
@@ -260,10 +265,33 @@ pub fn show_session_viewer(
                 false
             };
 
-            // Forward keyboard & mouse events to the remote host when connected and not interacting with bar/modals
-            let modal_open = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(&ctx);
+            // Forward keyboard & mouse events to the remote host when connected and not interacting
+            // with bar/modals/text inputs. Importantly, do NOT use `ctx.egui_wants_keyboard_input()`
+            // here because Tab focus or our own `canvas_id` focus lock would falsely disable input!
+            let modal_open =
+                external_modal_open || egui::Popup::is_any_open(&ctx) || ctx.text_edit_focused();
             let canvas_active =
                 state == SessionState::Connected && window_focused && !bar_hovered && !modal_open;
+
+            // Lock egui keyboard focus onto the remote desktop canvas whenever active so pressing
+            // Tab, Shift+Tab, Arrow keys, or Escape NEVER cycles focus to Rustop's host toolbar
+            // buttons in windowed mode (works identically on Windows, macOS, and Linux!).
+            if canvas_active {
+                ctx.memory_mut(|m| {
+                    if !m.has_focus(canvas_id) {
+                        m.request_focus(canvas_id);
+                    }
+                    m.set_focus_lock_filter(
+                        canvas_id,
+                        egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        },
+                    );
+                });
+            }
 
             // Apply the remote server's native OS hardware cursor (resize arrows, I-beam text,
             // link hand, busy spinners, custom app cursors, or hidden) whenever hovering/dragging

@@ -1770,6 +1770,24 @@ impl RustopApp {
                                     ui.close();
                                 }
                                 ui.separator();
+                                let mut win_shortcuts =
+                                    session.profile.local_resources.keyboard_hook
+                                        == crate::profile::KeyboardHookMode::OnRemoteComputer;
+                                if ui
+                                    .checkbox(
+                                        &mut win_shortcuts,
+                                        "Send Alt+Tab / Win when windowed",
+                                    )
+                                    .clicked()
+                                {
+                                    session.profile.local_resources.keyboard_hook =
+                                        if win_shortcuts {
+                                            crate::profile::KeyboardHookMode::OnRemoteComputer
+                                        } else {
+                                            crate::profile::KeyboardHookMode::OnlyWhenFullscreen
+                                        };
+                                    ui.close();
+                                }
                                 let mut m = mask_addresses;
                                 if ui.checkbox(&mut m, "Mask IP / Hostname").clicked() {
                                     req_toggle_mask = true;
@@ -2177,6 +2195,7 @@ impl eframe::App for RustopApp {
                         &mut self.show_diagnostics,
                         self.store.protect_from_capture,
                         self.store.mask_addresses,
+                        modal_active,
                         &self.kbd_hook,
                     );
                     if modal_active {
