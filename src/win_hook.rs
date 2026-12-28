@@ -37,9 +37,9 @@ mod platform {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4, VK_INSERT, VK_K, VK_L,
-        VK_LWIN, VK_MENU, VK_P, VK_RETURN, VK_RWIN, VK_S, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB,
-        VK_V, VK_X,
+        GetAsyncKeyState, VK_C, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4, VK_G, VK_INSERT, VK_K,
+        VK_L, VK_LWIN, VK_MENU, VK_P, VK_R, VK_RETURN, VK_RWIN, VK_S, VK_SHIFT, VK_SNAPSHOT,
+        VK_SPACE, VK_TAB, VK_V, VK_X,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
@@ -143,6 +143,7 @@ mod platform {
         // Always keep Rustop local hotkeys local:
         // Ctrl+Alt+Enter (fullscreen), Ctrl+Alt+P (capture shield), Ctrl+Alt+S (copy screenshot),
         // Ctrl+Alt+K (quick-switch palette), Ctrl+Alt+V (paste as keystrokes), Ctrl+Alt+L (lock),
+        // Ctrl+Alt+G (multi-session wall view), Ctrl+Alt+R (session clip recorder),
         // and Ctrl+Alt+Del (OS CAD).
         if ctrl
             && alt
@@ -152,6 +153,8 @@ mod platform {
                 || vk == VK_K.0
                 || vk == VK_V.0
                 || vk == VK_L.0
+                || vk == VK_G.0
+                || vk == VK_R.0
                 || vk == VK_DELETE.0)
         {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };

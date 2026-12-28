@@ -16,6 +16,7 @@ use crate::profile::{KeyboardHookMode, ScalingMode};
 use crate::session::{
     ActiveSession, CachedCursorState, RemotePointer, SessionState, decoded_pointer_to_cursor_image,
 };
+use crate::snippets::CommandSnippet;
 use crate::win_hook::{HookCaptureMode, HookKeyEvent, SystemKeyboardHook};
 
 /// Actions emitted by an active RDP viewer back to `RustopApp`.
@@ -29,11 +30,18 @@ pub enum ViewerAction {
     Disconnect,
     Reconnect,
     CancelAutoReconnect,
+    WaitForReboot,
+    CancelRebootWatch,
     BackToLauncher,
     SaveScreenshot,
     CopyScreenshot,
     TypeClipboard,
     OpenQuickSwitch,
+    ToggleWallView,
+    ToggleRecording,
+    RunSnippet(String),
+    OpenSnippetsManager,
+    ToggleMicrophone,
     LockApp,
     DropFiles(Vec<PathBuf>),
 }
@@ -48,6 +56,8 @@ pub fn show_session_viewer(
     protect_from_capture: bool,
     mask_addresses: bool,
     lock_configured: bool,
+    snippets: &[CommandSnippet],
+    reboot_watch_secs: Option<u64>,
     toast: Option<(bool, &str)>,
     external_modal_open: bool,
     kbd_hook: &SystemKeyboardHook,
@@ -56,7 +66,11 @@ pub fn show_session_viewer(
     let ctx = ui.ctx().clone();
 
     session.poll_platform_hooks();
+    session.poll_recorder();
     session.flush_pending_resize();
+    if session.is_recording() {
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
 
     // Release all remote held keys if the OS window loses focus (prevents stuck Ctrl/Alt/Shift!)
     let window_focused = ctx.input(|i| i.focused);
@@ -147,12 +161,17 @@ pub fn show_session_viewer(
                     }
                     ui.separator();
                     ui.label(format!(
-                        "TLS: {}  |  Kerberos: {}  |  Frames: {}",
+                        "TLS: {}  |  Kerberos: {}  |  Mic: {}  |  Frames: {}",
                         if telemetry.tls_active { "Yes" } else { "No" },
                         if telemetry.kerberos_active {
                             "Yes"
                         } else {
                             "No"
+                        },
+                        if session.profile.local_resources.audio_recording {
+                            "ON"
+                        } else {
+                            "Off"
                         },
                         telemetry.frames_received
                     ));
@@ -269,6 +288,7 @@ pub fn show_session_viewer(
                     protect_from_capture,
                     mask_addresses,
                     lock_configured,
+                    snippets,
                     &mut actions,
                 )
             } else {
@@ -441,7 +461,7 @@ pub fn show_session_viewer(
                         secs_left,
                     )
                 });
-                if auto_reconnect_info.is_some() {
+                if auto_reconnect_info.is_some() || reboot_watch_secs.is_some() {
                     ctx.request_repaint_after(Duration::from_millis(250));
                 }
                 render_status_overlay(
@@ -450,6 +470,7 @@ pub fn show_session_viewer(
                     overlay_title,
                     &state,
                     auto_reconnect_info,
+                    reboot_watch_secs,
                     &mut actions,
                 );
             }
@@ -679,6 +700,7 @@ fn render_flat_connection_bar(
     protect_from_capture: bool,
     mask_addresses: bool,
     lock_configured: bool,
+    snippets: &[CommandSnippet],
     actions: &mut Vec<ViewerAction>,
 ) -> bool {
     let ctx = ui.ctx();
@@ -948,6 +970,30 @@ fn render_flat_connection_bar(
                         }
 
                         if !session.bar_collapsed {
+                            // Live red REC pill right in the fullscreen bar while recording
+                            if let Some(secs) = session.recording_elapsed_secs() {
+                                let rec_btn = egui::Button::new(
+                                    RichText::new(format!("● REC {:02}:{:02}", secs / 60, secs % 60))
+                                        .color(Color32::WHITE)
+                                        .strong()
+                                        .size(11.0),
+                                )
+                                .fill(Color32::from_rgb(198, 42, 42))
+                                .min_size(Vec2::new(66.0, 20.0));
+                                let rec_resp = ui
+                                    .add(rec_btn)
+                                    .on_hover_text("Stop & save clip recording (Ctrl+Alt+R)");
+                                if rec_resp.hovered()
+                                    || rec_resp.clicked()
+                                    || rec_resp.is_pointer_button_down_on()
+                                {
+                                    over_control_button = true;
+                                }
+                                if rec_resp.clicked() {
+                                    actions.push(ViewerAction::ToggleRecording);
+                                }
+                            }
+
                             // 4. Compact Tools / Keys Menu (▾)
                             let default_visuals = ui.visuals().clone();
                             ui.scope(|ui| {
@@ -998,6 +1044,29 @@ fn render_flat_connection_bar(
                                                 actions.push(ViewerAction::TypeClipboard);
                                                 ui.close();
                                             }
+                                            ui.menu_button("Snippets ▸", |ui| {
+                                                if snippets.is_empty() {
+                                                    ui.label(RichText::new("No snippets yet").weak().small());
+                                                } else {
+                                                    for snip in snippets {
+                                                        if ui
+                                                            .button(&snip.name)
+                                                            .on_hover_text(&snip.body)
+                                                            .clicked()
+                                                        {
+                                                            actions.push(ViewerAction::RunSnippet(
+                                                                snip.body.clone(),
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                }
+                                                ui.separator();
+                                                if ui.button("Manage Snippets...").clicked() {
+                                                    actions.push(ViewerAction::OpenSnippetsManager);
+                                                    ui.close();
+                                                }
+                                            });
                                             if ui.button("Copy Screenshot (Ctrl+Alt+S)").clicked() {
                                                 actions.push(ViewerAction::CopyScreenshot);
                                                 ui.close();
@@ -1006,8 +1075,36 @@ fn render_flat_connection_bar(
                                                 actions.push(ViewerAction::SaveScreenshot);
                                                 ui.close();
                                             }
+                                            let rec_lbl = match session.recording_elapsed_secs() {
+                                                Some(s) => format!(
+                                                    "Stop Recording ({:02}:{:02}) (Ctrl+Alt+R)",
+                                                    s / 60,
+                                                    s % 60
+                                                ),
+                                                None => "Record Clip (Ctrl+Alt+R)".to_owned(),
+                                            };
+                                            if ui.button(rec_lbl).clicked() {
+                                                actions.push(ViewerAction::ToggleRecording);
+                                                ui.close();
+                                            }
+                                            if ui.button("Wall View (Ctrl+Alt+G)").clicked() {
+                                                actions.push(ViewerAction::ToggleWallView);
+                                                ui.close();
+                                            }
                                             if ui.button("Quick Switch (Ctrl+Alt+K)").clicked() {
                                                 actions.push(ViewerAction::OpenQuickSwitch);
+                                                ui.close();
+                                            }
+                                            let mut mic_on =
+                                                session.profile.local_resources.audio_recording;
+                                            if ui
+                                                .checkbox(
+                                                    &mut mic_on,
+                                                    "Microphone Passthrough (reconnects)",
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(ViewerAction::ToggleMicrophone);
                                                 ui.close();
                                             }
                                             if lock_configured
@@ -1216,10 +1313,11 @@ fn render_status_overlay(
     title: &str,
     state: &SessionState,
     auto_reconnect_info: Option<(u32, u32, u64)>,
+    reboot_watch_secs: Option<u64>,
     actions: &mut Vec<ViewerAction>,
 ) {
     egui::Area::new(ui.make_persistent_id("rustop_session_overlay"))
-        .fixed_pos(panel_rect.center() - Vec2::new(205.0, 105.0))
+        .fixed_pos(panel_rect.center() - Vec2::new(205.0, 112.0))
         .order(egui::Order::Middle)
         .show(ui.ctx(), |ui| {
             Frame::new()
@@ -1260,7 +1358,31 @@ fn render_status_overlay(
                                     Color32::from_rgb(200, 210, 225)
                                 };
                                 ui.label(RichText::new(msg).color(col).size(12.0));
-                                if let Some((attempt, max_attempts, secs_left)) =
+                                if let Some(elapsed) = reboot_watch_secs {
+                                    ui.add_space(10.0);
+                                    ui.spinner();
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Waiting for server to come back online... ({elapsed}s)"
+                                        ))
+                                        .color(Color32::from_rgb(95, 225, 150))
+                                        .strong()
+                                        .size(12.5),
+                                    );
+                                    ui.add_space(12.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Reconnect Now").clicked() {
+                                            actions.push(ViewerAction::Reconnect);
+                                        }
+                                        if ui.button("Cancel Watch").clicked() {
+                                            actions.push(ViewerAction::CancelRebootWatch);
+                                        }
+                                        if ui.button("Launcher").clicked() {
+                                            actions.push(ViewerAction::BackToLauncher);
+                                        }
+                                    });
+                                } else if let Some((attempt, max_attempts, secs_left)) =
                                     auto_reconnect_info
                                 {
                                     ui.add_space(10.0);
@@ -1292,7 +1414,16 @@ fn render_status_overlay(
                                         if ui.button("Reconnect").clicked() {
                                             actions.push(ViewerAction::Reconnect);
                                         }
-                                        if ui.button("Back to Launcher").clicked() {
+                                        if ui
+                                            .button("Wait for Reboot")
+                                            .on_hover_text(
+                                                "Poll every 3s and auto-reconnect the instant this server comes back online",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(ViewerAction::WaitForReboot);
+                                        }
+                                        if ui.button("Launcher").clicked() {
                                             actions.push(ViewerAction::BackToLauncher);
                                         }
                                     });
@@ -1468,6 +1599,14 @@ fn forward_session_input(
                         }
                         egui::Key::L => {
                             actions.push(ViewerAction::LockApp);
+                            continue;
+                        }
+                        egui::Key::G => {
+                            actions.push(ViewerAction::ToggleWallView);
+                            continue;
+                        }
+                        egui::Key::R => {
+                            actions.push(ViewerAction::ToggleRecording);
                             continue;
                         }
                         _ => {}

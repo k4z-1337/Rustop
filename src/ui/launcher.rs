@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use egui::{
     Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Stroke, Vec2,
 };
@@ -9,6 +11,8 @@ use crate::profile::{
     DriveRedirectMode, GatewayMode, KeyboardHookMode, ProfileStore, RESOLUTION_PRESETS,
     RemoteGuardSetting, SCALE_FACTORS, ScalingMode, ServerAuthLevel, SharedFolder,
 };
+use crate::ssh_tunnel::SshJumpSecrets;
+use crate::watchdog::OnlineStatus;
 use crate::wireguard::{WireGuardSecrets, short_key_preview};
 
 pub const COMPACT_SIZE: [f32; 2] = [476.0, 266.0];
@@ -41,7 +45,7 @@ impl OptionsTab {
             Self::Display => "Display",
             Self::LocalResources => "Local Resources",
             Self::Experience => "Experience",
-            Self::WireGuard => "WireGuard",
+            Self::WireGuard => "Tunnels",
             Self::Advanced => "Advanced",
         }
     }
@@ -64,6 +68,14 @@ pub enum LauncherAction {
     ApplyWireGuardConfText(String),
     RemoveWireGuardConf,
     TestWireGuard,
+    SaveReusableWireGuardTunnel(String),
+    SelectReusableWireGuardTunnel(Option<Uuid>),
+    DeleteReusableWireGuardTunnel(Uuid),
+    BrowseSshKeyFile,
+    TestSshTunnel,
+    RefreshAudioDevices,
+    RefreshOnlineStatuses,
+    WaitForReboot,
     SendWol,
     ClearSavedPassword,
     OpenHelp,
@@ -71,6 +83,7 @@ pub enum LauncherAction {
     ToggleOptions(bool),
     ToggleCaptureProtection,
     ToggleMaskAddresses,
+    ToggleMicrophone,
     RequestClearAllData,
 }
 
@@ -84,6 +97,13 @@ pub struct LauncherState {
     pub wg_show_paste_box: bool,
     pub wg_paste_input: String,
     pub wg_test_status: Option<(bool, String)>,
+    pub wg_save_tunnel_name: String,
+    pub ssh_secrets: SshJumpSecrets,
+    pub ssh_test_status: Option<(bool, String)>,
+    pub audio_input_devices: Vec<String>,
+    pub audio_output_devices: Vec<String>,
+    pub audio_devices_loaded: bool,
+    pub online_statuses: HashMap<Uuid, OnlineStatus>,
     pub password_loaded_from_keyring: bool,
     pub show_options: bool,
     pub active_tab: OptionsTab,
@@ -109,6 +129,13 @@ impl Default for LauncherState {
             wg_show_paste_box: false,
             wg_paste_input: String::new(),
             wg_test_status: None,
+            wg_save_tunnel_name: String::new(),
+            ssh_secrets: SshJumpSecrets::default(),
+            ssh_test_status: None,
+            audio_input_devices: Vec::new(),
+            audio_output_devices: Vec::new(),
+            audio_devices_loaded: false,
+            online_statuses: HashMap::new(),
             password_loaded_from_keyring: false,
             show_options: false,
             active_tab: OptionsTab::General,
@@ -416,14 +443,41 @@ impl LauncherState {
                         },
                     );
                     ui.end_row();
+                } else if self.draft.advanced.ssh_jump.is_active() {
+                    ui.label("SSH Jump:");
+                    let ssh_summary = if store.mask_addresses {
+                        mask_host(&self.draft.advanced.ssh_jump.host)
+                    } else {
+                        self.draft.advanced.ssh_jump.display_summary()
+                    };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(val_col_w, 20.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(val_col_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&ssh_summary)
+                                        .color(Color32::from_rgb(110, 185, 255))
+                                        .size(12.0),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&ssh_summary);
+                        },
+                    );
+                    ui.end_row();
                 }
             });
 
-        ui.add_space(if self.draft.advanced.wireguard.is_active() {
-            6.0
-        } else {
-            12.0
-        });
+        ui.add_space(
+            if self.draft.advanced.wireguard.is_active() || self.draft.advanced.ssh_jump.is_active()
+            {
+                6.0
+            } else {
+                12.0
+            },
+        );
         ui.allocate_ui_with_layout(
             Vec2::new(panel_w, 0.0),
             Layout::top_down(Align::LEFT),
@@ -554,7 +608,9 @@ impl LauncherState {
                                 enter_pressed = self.render_tab_general(ui, store, actions, dark);
                             }
                             OptionsTab::Display => self.render_tab_display(ui, dark),
-                            OptionsTab::LocalResources => self.render_tab_local_resources(ui, dark),
+                            OptionsTab::LocalResources => {
+                                self.render_tab_local_resources(ui, actions, dark)
+                            }
                             OptionsTab::Experience => self.render_tab_experience(ui, dark),
                             OptionsTab::WireGuard => {
                                 self.render_tab_wireguard(ui, store, actions, dark)
@@ -593,9 +649,20 @@ impl LauncherState {
 
             // Classic integrated combo dropdown arrow showing Saved Profiles + Recent Computers
             ui.menu_button("▾", |ui| {
-                ui.set_min_width(250.0);
+                ui.set_min_width(270.0);
                 if !store.profiles.is_empty() {
-                    ui.label(RichText::new("Saved Profiles").small().strong().weak());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Saved Profiles").small().strong().weak());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button("↻ Check")
+                                .on_hover_text("Probe live TCP latency for saved servers")
+                                .clicked()
+                            {
+                                actions.push(LauncherAction::RefreshOnlineStatuses);
+                            }
+                        });
+                    });
                     ui.separator();
                     let mut profiles: Vec<&ConnectionProfile> = store.profiles.iter().collect();
                     profiles.sort_by(|a, b| {
@@ -623,10 +690,37 @@ impl LauncherState {
                         } else {
                             format!("{star}{}  ({})", p.name.trim(), p.general.display_address())
                         };
-                        if ui.button(label).clicked() {
-                            actions.push(LauncherAction::SelectProfile(p.id));
-                            ui.close();
-                        }
+                        let status = self.online_statuses.get(&p.id).copied();
+                        ui.horizontal(|ui| {
+                            if ui.button(label).clicked() {
+                                actions.push(LauncherAction::SelectProfile(p.id));
+                                ui.close();
+                            }
+                            if let Some(st) = status {
+                                ui.with_layout(
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| match st {
+                                        OnlineStatus::Online(ms) => {
+                                            ui.label(
+                                                RichText::new(format!("● {ms}ms"))
+                                                    .color(Color32::from_rgb(55, 200, 115))
+                                                    .small(),
+                                            );
+                                        }
+                                        OnlineStatus::Offline => {
+                                            ui.label(
+                                                RichText::new("● offline")
+                                                    .color(Color32::from_rgb(220, 85, 85))
+                                                    .small(),
+                                            );
+                                        }
+                                        OnlineStatus::Checking => {
+                                            ui.label(RichText::new("…").weak().small());
+                                        }
+                                    },
+                                );
+                            }
+                        });
                     }
                 }
 
@@ -712,10 +806,10 @@ impl LauncherState {
                         actions.push(LauncherAction::ToggleOptions(self.show_options));
                     }
 
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     let shield_on = store.protect_from_capture;
                     let shield_btn = egui::Button::new(
-                        RichText::new(if shield_on { "Shield: ON" } else { "Shield" })
+                        RichText::new("Shield")
                             .size(11.5)
                             .color(if shield_on {
                                 Color32::from_rgb(50, 210, 120)
@@ -730,9 +824,11 @@ impl LauncherState {
                     });
                     if ui
                         .add(shield_btn)
-                        .on_hover_text(
-                            "Screen Capture Protection (Ctrl+Alt+P): blacks out & hides Rustop from Discord, OBS, Zoom, Teams, and screenshots",
-                        )
+                        .on_hover_text(if shield_on {
+                            "Screen Capture Protection: ON (Ctrl+Alt+P to disable)"
+                        } else {
+                            "Screen Capture Protection: OFF (Ctrl+Alt+P to hide Rustop from Discord/OBS/Zoom/screenshots)"
+                        })
                         .clicked()
                     {
                         actions.push(LauncherAction::ToggleCaptureProtection);
@@ -740,7 +836,7 @@ impl LauncherState {
 
                     let mask_on = store.mask_addresses;
                     let mask_btn = egui::Button::new(
-                        RichText::new(if mask_on { "IP: Hidden" } else { "Hide IP" })
+                        RichText::new("Hide IP")
                             .size(11.5)
                             .color(if mask_on {
                                 Color32::from_rgb(95, 175, 255)
@@ -755,12 +851,41 @@ impl LauncherState {
                     });
                     if ui
                         .add(mask_btn)
-                        .on_hover_text(
-                            "Mask IP addresses, hostnames, and usernames on screen (Streamer Mode)",
-                        )
+                        .on_hover_text(if mask_on {
+                            "IP Masking (Streamer Mode): ON — click to show addresses"
+                        } else {
+                            "Mask IP addresses, hostnames, and usernames on screen (Streamer Mode)"
+                        })
                         .clicked()
                     {
                         actions.push(LauncherAction::ToggleMaskAddresses);
+                    }
+
+                    let mic_on = self.draft.local_resources.audio_recording;
+                    let mic_btn = egui::Button::new(
+                        RichText::new("Mic")
+                            .size(11.5)
+                            .color(if mic_on {
+                                Color32::from_rgb(70, 220, 145)
+                            } else {
+                                ui.visuals().text_color()
+                            }),
+                    )
+                    .stroke(if mic_on {
+                        Stroke::new(1.2, Color32::from_rgb(55, 195, 120))
+                    } else {
+                        Stroke::new(1.0, ui.visuals().widgets.inactive.bg_stroke.color)
+                    });
+                    if ui
+                        .add(mic_btn)
+                        .on_hover_text(if mic_on {
+                            "Microphone Passthrough: ON — remote Windows PC can use your local mic (configure device in Options → Local Resources)"
+                        } else {
+                            "Microphone Passthrough: OFF — click to pass your local microphone into Windows over RDP"
+                        })
+                        .clicked()
+                    {
+                        actions.push(LauncherAction::ToggleMicrophone);
                     }
 
                     // Right: [ Connect ] [ Help ]
@@ -1120,15 +1245,25 @@ impl LauncherState {
 
     // ── Classic Tab 3: Local Resources ───────────────────────────────────────
 
-    fn render_tab_local_resources(&mut self, ui: &mut egui::Ui, dark: bool) {
-        group_box(ui, "Remote audio", dark, |ui| {
+    fn render_tab_local_resources(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<LauncherAction>,
+        dark: bool,
+    ) {
+        if !self.audio_devices_loaded {
+            self.audio_devices_loaded = true;
+            actions.push(LauncherAction::RefreshAudioDevices);
+        }
+
+        group_box(ui, "Remote audio & Microphone passthrough", dark, |ui| {
             egui::Grid::new("res_audio_grid")
                 .num_columns(2)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
                     ui.label("Playback:");
                     egui::ComboBox::from_id_salt("res_audio_play")
-                        .width(210.0)
+                        .width(235.0)
                         .selected_text(self.draft.local_resources.audio_playback.label())
                         .show_ui(ui, |ui| {
                             for &opt in AudioPlaybackSetting::ALL {
@@ -1143,7 +1278,7 @@ impl LauncherState {
 
                     ui.label("Quality:");
                     egui::ComboBox::from_id_salt("res_audio_qual")
-                        .width(210.0)
+                        .width(235.0)
                         .selected_text(self.draft.local_resources.audio_quality.label())
                         .show_ui(ui, |ui| {
                             for &opt in AudioQualitySetting::ALL {
@@ -1155,10 +1290,80 @@ impl LauncherState {
                             }
                         });
                     ui.end_row();
+
+                    ui.label("Speaker:");
+                    ui.horizontal(|ui| {
+                        let out_label = if self.draft.local_resources.audio_output_device.is_empty()
+                        {
+                            "System Default Speaker".to_owned()
+                        } else {
+                            self.draft.local_resources.audio_output_device.clone()
+                        };
+                        egui::ComboBox::from_id_salt("res_audio_out_dev")
+                            .width(205.0)
+                            .selected_text(out_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.draft.local_resources.audio_output_device,
+                                    String::new(),
+                                    "System Default Speaker",
+                                );
+                                for dev in &self.audio_output_devices {
+                                    ui.selectable_value(
+                                        &mut self.draft.local_resources.audio_output_device,
+                                        dev.clone(),
+                                        dev,
+                                    );
+                                }
+                            });
+                        if ui
+                            .small_button("↻")
+                            .on_hover_text("Refresh local audio devices")
+                            .clicked()
+                        {
+                            actions.push(LauncherAction::RefreshAudioDevices);
+                        }
+                    });
+                    ui.end_row();
                 });
+
+            ui.add_space(4.0);
             ui.checkbox(
                 &mut self.draft.local_resources.audio_recording,
-                "Record from this computer (Microphone)",
+                "Pass through my microphone to Windows (MS-RDPEAI)",
+            );
+
+            if self.draft.local_resources.audio_recording {
+                ui.horizontal(|ui| {
+                    ui.label("Microphone:");
+                    let mic_label = if self.draft.local_resources.audio_input_device.is_empty() {
+                        "System Default Microphone".to_owned()
+                    } else {
+                        self.draft.local_resources.audio_input_device.clone()
+                    };
+                    egui::ComboBox::from_id_salt("res_audio_in_dev")
+                        .width(225.0)
+                        .selected_text(mic_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.draft.local_resources.audio_input_device,
+                                String::new(),
+                                "System Default Microphone",
+                            );
+                            for dev in &self.audio_input_devices {
+                                ui.selectable_value(
+                                    &mut self.draft.local_resources.audio_input_device,
+                                    dev.clone(),
+                                    dev,
+                                );
+                            }
+                        });
+                });
+            }
+
+            ui.checkbox(
+                &mut self.draft.local_resources.redirect_multiple_audio_devices,
+                "Expose real audio device names (Windows 11 / Multi-Device Audio)",
             );
         });
 
@@ -1566,7 +1771,7 @@ impl LauncherState {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.draft.mac_address)
                                     .hint_text("AA:BB:CC:DD:EE:FF")
-                                    .desired_width(145.0),
+                                    .desired_width(135.0),
                             );
                             if ui
                                 .add_enabled(
@@ -1576,6 +1781,18 @@ impl LauncherState {
                                 .clicked()
                             {
                                 actions.push(LauncherAction::SendWol);
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.draft.general.computer.trim().is_empty(),
+                                    egui::Button::new("Wait Online"),
+                                )
+                                .on_hover_text(
+                                    "Watch port 3389 every 3s and auto-connect once this machine boots",
+                                )
+                                .clicked()
+                            {
+                                actions.push(LauncherAction::WaitForReboot);
                             }
                         });
                         ui.end_row();
@@ -1606,6 +1823,50 @@ impl LauncherState {
             "WireGuard Tunnel (Userspace — No Admin / Driver Required)",
             dark,
             |ui| {
+                // Reusable Named WireGuard Tunnels dropdown
+                ui.horizontal(|ui| {
+                    ui.label("Saved Tunnel:");
+                    let selected_id = self.draft.advanced.wireguard.saved_tunnel_id;
+                    let selected_label = selected_id
+                        .and_then(|tid| store.wireguard_tunnels.iter().find(|t| t.id == tid))
+                        .map(|t| {
+                            if store.mask_addresses {
+                                format!("{} • {}", t.name, mask_host(&t.settings.endpoint))
+                            } else {
+                                t.display_label()
+                            }
+                        })
+                        .unwrap_or_else(|| "Custom / Per-Profile".to_owned());
+
+                    let mut next_choice = selected_id;
+                    egui::ComboBox::from_id_salt("wg_reusable_tunnel_combo")
+                        .width(210.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut next_choice, None, "Custom / Per-Profile");
+                            for tun in &store.wireguard_tunnels {
+                                let lbl = if store.mask_addresses {
+                                    format!("{} • {}", tun.name, mask_host(&tun.settings.endpoint))
+                                } else {
+                                    tun.display_label()
+                                };
+                                ui.selectable_value(&mut next_choice, Some(tun.id), lbl);
+                            }
+                        });
+                    if next_choice != selected_id {
+                        actions.push(LauncherAction::SelectReusableWireGuardTunnel(next_choice));
+                    }
+                    if let Some(tid) = selected_id
+                        && ui
+                            .small_button("Delete")
+                            .on_hover_text("Delete this saved reusable WireGuard tunnel")
+                            .clicked()
+                    {
+                        actions.push(LauncherAction::DeleteReusableWireGuardTunnel(tid));
+                    }
+                });
+
+                ui.add_space(4.0);
                 let configured = self.draft.advanced.wireguard.is_configured();
                 ui.add_enabled(
                     configured,
@@ -1828,15 +2089,36 @@ impl LauncherState {
                     ui.add_space(8.0);
                     let can_test = self.draft.advanced.wireguard.is_configured()
                         && !self.wg_secrets.private_key.is_empty();
-                    if ui
-                        .add_enabled(can_test, egui::Button::new("Test WireGuard"))
-                        .on_hover_text(
-                            "Run a real WireGuard Noise handshake and test reachability to the remote computer",
-                        )
-                        .clicked()
-                    {
-                        actions.push(LauncherAction::TestWireGuard);
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(can_test, egui::Button::new("Test WireGuard"))
+                            .on_hover_text(
+                                "Run a real WireGuard Noise handshake and test reachability to the remote computer",
+                            )
+                            .clicked()
+                        {
+                            actions.push(LauncherAction::TestWireGuard);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.wg_save_tunnel_name)
+                                .hint_text("Tunnel name (e.g. Office VPN)")
+                                .desired_width(145.0),
+                        );
+                        if ui
+                            .add_enabled(can_test, egui::Button::new("Save Reusable"))
+                            .on_hover_text(
+                                "Save this WireGuard config to reuse across any RDP profile",
+                            )
+                            .clicked()
+                        {
+                            let name = if self.wg_save_tunnel_name.trim().is_empty() {
+                                self.draft.advanced.wireguard.config_name.clone()
+                            } else {
+                                self.wg_save_tunnel_name.trim().to_owned()
+                            };
+                            actions.push(LauncherAction::SaveReusableWireGuardTunnel(name));
+                        }
+                    });
                 }
 
                 if let Some((ok, text)) = &self.wg_test_status {
@@ -1860,6 +2142,118 @@ impl LauncherState {
                     )
                     .wrap(),
                 );
+            },
+        );
+
+        ui.add_space(8.0);
+
+        // Built-in Pure-Rust SSH Bastion / Jump Host Tunnel
+        group_box(
+            ui,
+            "SSH Jump Host / Bastion Tunnel (Pure Rust — No ssh.exe)",
+            dark,
+            |ui| {
+                ui.checkbox(
+                    &mut self.draft.advanced.ssh_jump.enabled,
+                    "Tunnel RDP through an SSH bastion host (direct-tcpip)",
+                );
+                if self.draft.advanced.wireguard.is_active() && self.draft.advanced.ssh_jump.enabled
+                {
+                    ui.label(
+                        RichText::new(
+                            "Note: WireGuard is currently enabled and takes precedence; disable WireGuard to use SSH Jump.",
+                        )
+                        .color(Color32::from_rgb(235, 175, 65))
+                        .small(),
+                    );
+                }
+                ui.add_space(4.0);
+                egui::Grid::new("ssh_jump_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 5.0])
+                    .min_col_width(86.0)
+                    .show(ui, |ui| {
+                        ui.label("Bastion host:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.draft.advanced.ssh_jump.host)
+                                    .password(store.mask_addresses)
+                                    .hint_text("bastion.example.com")
+                                    .desired_width(185.0),
+                            );
+                            ui.label("Port:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.draft.advanced.ssh_jump.port)
+                                    .range(1..=65535),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("SSH user:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.advanced.ssh_jump.username)
+                                .hint_text("ubuntu / root / ops")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+
+                        ui.label("Private key:");
+                        ui.horizontal(|ui| {
+                            let kw = (ui.available_width() - 68.0).max(120.0);
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.draft.advanced.ssh_jump.key_path,
+                                )
+                                .hint_text("Optional ~/.ssh/id_ed25519 or .pem")
+                                .desired_width(kw),
+                            );
+                            if ui.button("Browse...").clicked() {
+                                actions.push(LauncherAction::BrowseSshKeyFile);
+                            }
+                        });
+                        ui.end_row();
+
+                        if !self.draft.advanced.ssh_jump.key_path.trim().is_empty() {
+                            ui.label("Key pass:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ssh_secrets.key_passphrase)
+                                    .password(true)
+                                    .hint_text("Optional key passphrase (saved in OS Keyring)")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                        }
+
+                        ui.label("SSH password:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ssh_secrets.password)
+                                .password(true)
+                                .hint_text("Optional password auth (saved in OS Keyring)")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                let can_test_ssh = self.draft.advanced.ssh_jump.is_configured()
+                    && (!self.draft.advanced.ssh_jump.key_path.trim().is_empty()
+                        || !self.ssh_secrets.password.is_empty());
+                if ui
+                    .add_enabled(can_test_ssh, egui::Button::new("Test SSH Tunnel"))
+                    .clicked()
+                {
+                    actions.push(LauncherAction::TestSshTunnel);
+                }
+
+                if let Some((ok, text)) = &self.ssh_test_status {
+                    ui.add_space(4.0);
+                    let col = if *ok {
+                        Color32::from_rgb(40, 165, 90)
+                    } else {
+                        Color32::from_rgb(220, 70, 70)
+                    };
+                    ui.add(egui::Label::new(RichText::new(text).color(col).small()).wrap());
+                }
             },
         );
     }

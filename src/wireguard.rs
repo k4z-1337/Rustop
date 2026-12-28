@@ -233,6 +233,7 @@ pub fn parse_wireguard_conf(
 
     let settings = WireGuardSettings {
         enabled: true,
+        saved_tunnel_id: None,
         config_name: config_name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "wireguard.conf".to_owned()),

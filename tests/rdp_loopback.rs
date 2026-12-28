@@ -217,6 +217,7 @@ fn loopback_rdp_full_tls_prompt_render_input_screenshot_and_disconnect() {
             rdp_password: String::new(),
             gateway_password: String::new(),
             wireguard_secrets: WireGuardSecrets::default(),
+            ..Default::default()
         },
         rt.handle(),
         Arc::clone(&trusted_certs),
@@ -743,6 +744,7 @@ fn loopback_rdp_over_userspace_wireguard_tunnel() {
             rdp_password: String::new(),
             gateway_password: String::new(),
             wireguard_secrets: parsed_wg.secrets.clone(),
+            ..Default::default()
         },
         rt.handle(),
         Arc::clone(&trusted),
@@ -788,6 +790,7 @@ fn loopback_rdp_over_userspace_wireguard_tunnel() {
             rdp_password: String::new(),
             gateway_password: String::new(),
             wireguard_secrets: parsed_wg.secrets,
+            ..Default::default()
         },
         rt.handle(),
         Arc::clone(&trusted),

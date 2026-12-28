@@ -28,6 +28,22 @@ impl CredentialStore {
         format!("wg_psk:{profile_id}")
     }
 
+    fn wg_tunnel_private_key_account(tunnel_id: Uuid) -> String {
+        format!("wgtun_priv:{tunnel_id}")
+    }
+
+    fn wg_tunnel_preshared_key_account(tunnel_id: Uuid) -> String {
+        format!("wgtun_psk:{tunnel_id}")
+    }
+
+    fn ssh_password_account(profile_id: Uuid) -> String {
+        format!("ssh_pass:{profile_id}")
+    }
+
+    fn ssh_key_passphrase_account(profile_id: Uuid) -> String {
+        format!("ssh_keypass:{profile_id}")
+    }
+
     fn legacy_proxy_account(profile_id: Uuid) -> String {
         format!("proxy:{profile_id}")
     }
@@ -80,15 +96,70 @@ impl CredentialStore {
         Self::delete_secret(&Self::wg_preshared_key_account(profile_id))
     }
 
+    pub fn set_wg_tunnel_private_key(tunnel_id: Uuid, key: &str) -> Result<()> {
+        Self::set_secret(&Self::wg_tunnel_private_key_account(tunnel_id), key)
+    }
+
+    pub fn get_wg_tunnel_private_key(tunnel_id: Uuid) -> Option<String> {
+        Self::get_secret(&Self::wg_tunnel_private_key_account(tunnel_id))
+    }
+
+    pub fn delete_wg_tunnel_private_key(tunnel_id: Uuid) -> Result<()> {
+        Self::delete_secret(&Self::wg_tunnel_private_key_account(tunnel_id))
+    }
+
+    pub fn set_wg_tunnel_preshared_key(tunnel_id: Uuid, key: &str) -> Result<()> {
+        Self::set_secret(&Self::wg_tunnel_preshared_key_account(tunnel_id), key)
+    }
+
+    pub fn get_wg_tunnel_preshared_key(tunnel_id: Uuid) -> Option<String> {
+        Self::get_secret(&Self::wg_tunnel_preshared_key_account(tunnel_id))
+    }
+
+    pub fn delete_wg_tunnel_preshared_key(tunnel_id: Uuid) -> Result<()> {
+        Self::delete_secret(&Self::wg_tunnel_preshared_key_account(tunnel_id))
+    }
+
+    pub fn delete_wg_tunnel_secrets(tunnel_id: Uuid) {
+        let _ = Self::delete_wg_tunnel_private_key(tunnel_id);
+        let _ = Self::delete_wg_tunnel_preshared_key(tunnel_id);
+    }
+
+    pub fn set_ssh_password(profile_id: Uuid, password: &str) -> Result<()> {
+        Self::set_secret(&Self::ssh_password_account(profile_id), password)
+    }
+
+    pub fn get_ssh_password(profile_id: Uuid) -> Option<String> {
+        Self::get_secret(&Self::ssh_password_account(profile_id))
+    }
+
+    pub fn delete_ssh_password(profile_id: Uuid) -> Result<()> {
+        Self::delete_secret(&Self::ssh_password_account(profile_id))
+    }
+
+    pub fn set_ssh_key_passphrase(profile_id: Uuid, passphrase: &str) -> Result<()> {
+        Self::set_secret(&Self::ssh_key_passphrase_account(profile_id), passphrase)
+    }
+
+    pub fn get_ssh_key_passphrase(profile_id: Uuid) -> Option<String> {
+        Self::get_secret(&Self::ssh_key_passphrase_account(profile_id))
+    }
+
+    pub fn delete_ssh_key_passphrase(profile_id: Uuid) -> Result<()> {
+        Self::delete_secret(&Self::ssh_key_passphrase_account(profile_id))
+    }
+
     pub fn delete_all_for_profile(profile_id: Uuid) {
         let _ = Self::delete_rdp_password(profile_id);
         let _ = Self::delete_gateway_password(profile_id);
         let _ = Self::delete_wg_private_key(profile_id);
         let _ = Self::delete_wg_preshared_key(profile_id);
+        let _ = Self::delete_ssh_password(profile_id);
+        let _ = Self::delete_ssh_key_passphrase(profile_id);
         let _ = Self::delete_secret(&Self::legacy_proxy_account(profile_id));
     }
 
-    /// Deletes all saved RDP, Gateway, and WireGuard secrets for every known profile ID, and on
+    /// Deletes all saved RDP, Gateway, SSH, and WireGuard secrets for every known profile & tunnel ID, and on
     /// Windows also sweeps any orphaned `*.io.rustop.rdp` generic entries from Credential Manager.
     pub fn delete_all_rustop_credentials(known_profile_ids: &[Uuid]) -> usize {
         let mut removed = 0usize;
@@ -107,6 +178,22 @@ impl CredentialStore {
             }
             if Self::get_wg_preshared_key(id).is_some() {
                 let _ = Self::delete_wg_preshared_key(id);
+                removed += 1;
+            }
+            if Self::get_wg_tunnel_private_key(id).is_some() {
+                let _ = Self::delete_wg_tunnel_private_key(id);
+                removed += 1;
+            }
+            if Self::get_wg_tunnel_preshared_key(id).is_some() {
+                let _ = Self::delete_wg_tunnel_preshared_key(id);
+                removed += 1;
+            }
+            if Self::get_ssh_password(id).is_some() {
+                let _ = Self::delete_ssh_password(id);
+                removed += 1;
+            }
+            if Self::get_ssh_key_passphrase(id).is_some() {
+                let _ = Self::delete_ssh_key_passphrase(id);
                 removed += 1;
             }
             if Self::get_secret(&Self::legacy_proxy_account(id)).is_some() {

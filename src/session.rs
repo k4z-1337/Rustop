@@ -34,6 +34,9 @@ use crate::profile::{
     AudioPlaybackSetting, AudioQualitySetting, ConnectionProfile, ConnectionSpeed,
     DriveRedirectMode, GatewayMode, ProfileStore, RemoteGuardSetting, ScalingMode, ServerAuthLevel,
 };
+use crate::recorder::{FinishedRecording, SessionRecorder};
+use crate::snippets::{MacroStep, parse_macro_steps};
+use crate::ssh_tunnel::{LocalSshTunnel, SshJumpSecrets};
 use crate::wireguard::{LocalWireGuardTunnel, WireGuardSecrets};
 
 /// Runtime credentials supplied for a single session (never persisted in profiles).
@@ -42,6 +45,34 @@ pub struct SessionCredentials {
     pub rdp_password: String,
     pub gateway_password: String,
     pub wireguard_secrets: WireGuardSecrets,
+    pub ssh_secrets: SshJumpSecrets,
+}
+
+/// Enumerates local OS microphones (`inputs`) and speakers (`outputs`) available for RDP audio passthrough.
+pub fn list_local_audio_devices() -> (Vec<String>, Vec<String>) {
+    #[cfg(feature = "sound")]
+    {
+        use ironrdp::client::audio::{Direction, list_devices};
+        let mut inputs = Vec::new();
+        for dev in list_devices(Direction::Input) {
+            let name = dev.name.trim();
+            if !name.is_empty() && !inputs.iter().any(|x: &String| x == name) {
+                inputs.push(name.to_owned());
+            }
+        }
+        let mut outputs = Vec::new();
+        for dev in list_devices(Direction::Output) {
+            let name = dev.name.trim();
+            if !name.is_empty() && !outputs.iter().any(|x: &String| x == name) {
+                outputs.push(name.to_owned());
+            }
+        }
+        (inputs, outputs)
+    }
+    #[cfg(not(feature = "sound"))]
+    {
+        (Vec::new(), Vec::new())
+    }
 }
 
 /// Decision returned by the user in the interactive Certificate Trust modal.
@@ -429,7 +460,7 @@ pub fn build_ironrdp_config_with_connect_override(
         builder = builder.with_vmconnect(profile.advanced.vm_id.trim());
     }
 
-    // Audio playback & microphone capture
+    // Audio playback, microphone passthrough (MS-RDPEAI), device selection & multi-device RDPAUDIO endpoints
     #[cfg(feature = "sound")]
     {
         let audio_mode = match profile.local_resources.audio_playback {
@@ -442,13 +473,23 @@ pub fn build_ironrdp_config_with_connect_override(
             AudioQualitySetting::Medium => AudioQualityMode::Medium,
             AudioQualitySetting::High => AudioQualityMode::High,
         };
+        let playback_here =
+            profile.local_resources.audio_playback == AudioPlaybackSetting::PlayOnThisComputer;
+        let mic_enabled = profile.local_resources.audio_recording;
+        let in_dev = profile.local_resources.audio_input_device.trim();
+        let out_dev = profile.local_resources.audio_output_device.trim();
+        let multi_endpoints = profile.local_resources.redirect_multiple_audio_devices
+            && (playback_here || mic_enabled);
+
         builder = builder
             .with_audio_mode(audio_mode)
             .with_audio_quality_mode(quality)
-            .with_sound(
-                profile.local_resources.audio_playback == AudioPlaybackSetting::PlayOnThisComputer,
-            )
-            .with_audio_capture(profile.local_resources.audio_recording);
+            .with_sound(playback_here)
+            .with_audio_capture(mic_enabled)
+            .with_audio_input_device((!in_dev.is_empty()).then(|| in_dev.to_owned()))
+            .with_audio_output_device((!out_dev.is_empty()).then(|| out_dev.to_owned()))
+            .with_audio_endpoint_redirection(multi_endpoints)
+            .with_sync_server_default_audio_device(multi_endpoints);
     }
 
     // Device redirection (RDPDR)
@@ -662,10 +703,13 @@ pub struct ActiveSession {
     pub auto_reconnect_next_at: Option<Instant>,
     /// True if the user clicked Cancel during an auto-reconnect countdown.
     pub auto_reconnect_cancelled: bool,
-    /// Cancellation and live-status flags for asynchronous "Paste as Keystrokes" jobs.
+    /// Cancellation and live-status flags for asynchronous "Paste as Keystrokes" / Snippet jobs.
     typing_cancel: Arc<AtomicBool>,
     typing_active: Arc<AtomicBool>,
+    /// Optional active pure-Rust streaming session clip recorder (`Ctrl+Alt+R`).
+    pub recorder: Option<SessionRecorder>,
     _wg_tunnel: Option<LocalWireGuardTunnel>,
+    _ssh_tunnel: Option<LocalSshTunnel>,
     #[cfg(windows)]
     _win_clipboard: Option<ironrdp_cliprdr_native::WinClipboard>,
     #[cfg(windows)]
@@ -690,12 +734,11 @@ impl ActiveSession {
             bail!("Computer address cannot be empty");
         }
 
-        // Start a per-session userspace WireGuard tunnel when WireGuard is enabled on this profile.
-        // Keep the WireGuard handshake/connect timeout strictly shorter than IronRDP's X.224 timeout
-        // so unreachable peers or bad keys always surface a crisp WireGuard error rather than a
-        // generic X.224 negotiation timeout.
+        // Start a per-session userspace WireGuard tunnel or SSH bastion jump tunnel when enabled.
+        // Keep tunnel handshake timeout strictly shorter than IronRDP's X.224 timeout so errors
+        // surface cleanly rather than as generic X.224 timeouts.
         let rdp_timeout_secs = profile.advanced.connection_timeout_secs.clamp(5, 300);
-        let wg_timeout = Duration::from_secs(rdp_timeout_secs.saturating_sub(2).clamp(2, 12));
+        let tunnel_timeout = Duration::from_secs(rdp_timeout_secs.saturating_sub(2).clamp(2, 12));
         let wg_tunnel = if profile.advanced.wireguard.is_active() {
             Some(LocalWireGuardTunnel::start(
                 rt_handle,
@@ -703,13 +746,35 @@ impl ActiveSession {
                 creds.wireguard_secrets.clone(),
                 target_host.clone(),
                 target_port,
-                wg_timeout,
+                tunnel_timeout,
             )?)
         } else {
             None
         };
-        let connect_override = wg_tunnel.as_ref().map(LocalWireGuardTunnel::local_addr);
-        let wg_error_slot = wg_tunnel.as_ref().map(LocalWireGuardTunnel::error_slot);
+        let ssh_tunnel = if wg_tunnel.is_none() && profile.advanced.ssh_jump.is_active() {
+            Some(LocalSshTunnel::start(
+                rt_handle,
+                profile.advanced.ssh_jump.clone(),
+                creds.ssh_secrets.clone(),
+                target_host.clone(),
+                target_port,
+                tunnel_timeout,
+            )?)
+        } else {
+            None
+        };
+        let connect_override = wg_tunnel
+            .as_ref()
+            .map(LocalWireGuardTunnel::local_addr)
+            .or_else(|| ssh_tunnel.as_ref().map(LocalSshTunnel::local_addr));
+        let tunnel_error_slot: Option<(&'static str, Arc<Mutex<Option<String>>>)> = wg_tunnel
+            .as_ref()
+            .map(|t| ("WireGuard error", t.error_slot()))
+            .or_else(|| {
+                ssh_tunnel
+                    .as_ref()
+                    .map(|t| ("SSH tunnel error", t.error_slot()))
+            });
 
         let config = build_ironrdp_config_with_connect_override(
             &profile,
@@ -731,20 +796,32 @@ impl ActiveSession {
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
             if profile.advanced.wireguard.is_active() {
                 st.push_log(format!(
-                    "Connecting to {target_host}:{target_port} via WireGuard {} ({}x{}, {} bpp, NLA={})",
+                    "Connecting to {target_host}:{target_port} via WireGuard {} ({}x{}, {} bpp, NLA={}, Mic={})",
                     profile.advanced.wireguard.display_summary(),
                     width,
                     height,
                     profile.display.color_depth.bits(),
-                    profile.advanced.enable_nla
+                    profile.advanced.enable_nla,
+                    profile.local_resources.audio_recording
                 ));
-            } else {
+            } else if profile.advanced.ssh_jump.is_active() {
                 st.push_log(format!(
-                    "Connecting to {target_host}:{target_port} ({}x{}, {} bpp, NLA={})",
+                    "Connecting to {target_host}:{target_port} via SSH jump {} ({}x{}, {} bpp, NLA={}, Mic={})",
+                    profile.advanced.ssh_jump.display_summary(),
                     width,
                     height,
                     profile.display.color_depth.bits(),
-                    profile.advanced.enable_nla
+                    profile.advanced.enable_nla,
+                    profile.local_resources.audio_recording
+                ));
+            } else {
+                st.push_log(format!(
+                    "Connecting to {target_host}:{target_port} ({}x{}, {} bpp, NLA={}, Mic={})",
+                    width,
+                    height,
+                    profile.display.color_depth.bits(),
+                    profile.advanced.enable_nla,
+                    profile.local_resources.audio_recording
                 ));
             }
         }
@@ -945,13 +1022,13 @@ impl ActiveSession {
                         st.push_log(format!("Logon notice: {info:?}"));
                     }
                     RdpOutputEvent::ConnectionFailure(err) => {
-                        let wg_err = wg_error_slot
-                            .as_ref()
-                            .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()));
-                        let msg = match wg_err {
-                            Some(we) => format!("WireGuard error: {we}"),
-                            None => err.report().to_string(),
-                        };
+                        let tun_err = tunnel_error_slot.as_ref().and_then(|(prefix, slot)| {
+                            slot.lock()
+                                .ok()
+                                .and_then(|g| g.clone())
+                                .map(|m| format!("{prefix}: {m}"))
+                        });
+                        let msg = tun_err.unwrap_or_else(|| err.report().to_string());
                         error!(%msg, "RDP connection failure");
                         let mut st = shared_out.lock().unwrap_or_else(|e| e.into_inner());
                         st.unexpected_disconnect = true;
@@ -968,13 +1045,14 @@ impl ActiveSession {
                                 st.push_log(format!("Session ended: {msg}"));
                             }
                             Err(err) => {
-                                let wg_err = wg_error_slot
-                                    .as_ref()
-                                    .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()));
-                                let msg = match wg_err {
-                                    Some(we) => format!("WireGuard error: {we}"),
-                                    None => err.report().to_string(),
-                                };
+                                let tun_err =
+                                    tunnel_error_slot.as_ref().and_then(|(prefix, slot)| {
+                                        slot.lock()
+                                            .ok()
+                                            .and_then(|g| g.clone())
+                                            .map(|m| format!("{prefix}: {m}"))
+                                    });
+                                let msg = tun_err.unwrap_or_else(|| err.report().to_string());
                                 st.unexpected_disconnect = true;
                                 if !matches!(st.state, SessionState::Failed(_)) {
                                     st.state = SessionState::Disconnected(msg.clone());
@@ -1054,7 +1132,9 @@ impl ActiveSession {
             auto_reconnect_cancelled: false,
             typing_cancel: Arc::new(AtomicBool::new(false)),
             typing_active: Arc::new(AtomicBool::new(false)),
+            recorder: None,
             _wg_tunnel: wg_tunnel,
+            _ssh_tunnel: ssh_tunnel,
             #[cfg(windows)]
             _win_clipboard: win_clipboard,
             #[cfg(windows)]
@@ -1187,6 +1267,9 @@ impl ActiveSession {
     pub fn disconnect(&mut self) {
         self.user_disconnected = true;
         self.auto_reconnect_next_at = None;
+        if let Some(rec) = self.recorder.take() {
+            rec.abort();
+        }
         self.cancel_typing();
         self.release_all_input();
         self.input_sender.request_graceful_close();
@@ -1198,6 +1281,155 @@ impl ActiveSession {
                 st.state = SessionState::Disconnected("Closed by user".to_owned());
             }
         }
+    }
+
+    /// Uploads the latest RDP framebuffer into the session's GPU texture if `frame_generation`
+    /// changed (shared by both the main viewer and Live Multi-Session Wall View).
+    pub fn sync_gpu_texture(&mut self, ctx: &egui::Context) {
+        let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_upload = st.frame_generation != self.last_uploaded_gen
+            && st.width > 0
+            && st.height > 0
+            && st.rgba.len() == usize::from(st.width) * usize::from(st.height) * 4;
+        if needs_upload {
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [usize::from(st.width), usize::from(st.height)],
+                &st.rgba,
+            );
+            match &mut self.texture {
+                Some(handle) => handle.set(color_image, egui::TextureOptions::LINEAR),
+                None => {
+                    self.texture = Some(ctx.load_texture(
+                        format!("rdp_fb_{}", self.id),
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            self.last_uploaded_gen = st.frame_generation;
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    pub fn recording_elapsed_secs(&self) -> Option<u64> {
+        self.recorder.as_ref().map(|r| r.elapsed().as_secs())
+    }
+
+    pub fn start_recording(&mut self) -> Result<()> {
+        if self.recorder.is_some() {
+            return Ok(());
+        }
+        let rec = SessionRecorder::start(self.id)?;
+        self.recorder = Some(rec);
+        self.poll_recorder();
+        if let Ok(mut st) = self.shared.lock() {
+            st.push_log("Started session clip recording");
+        }
+        Ok(())
+    }
+
+    pub fn stop_recording(&mut self) -> Result<FinishedRecording> {
+        let Some(rec) = self.recorder.take() else {
+            bail!("not currently recording");
+        };
+        let finished = rec.stop()?;
+        if let Ok(mut st) = self.shared.lock() {
+            st.push_log(format!(
+                "Stopped clip recording ({} frames, {}s)",
+                finished.frame_count,
+                finished.duration.as_secs()
+            ));
+        }
+        Ok(finished)
+    }
+
+    pub fn poll_recorder(&mut self) {
+        let Some(rec) = &mut self.recorder else {
+            return;
+        };
+        if let Ok(st) = self.shared.lock()
+            && st.state == SessionState::Connected
+        {
+            rec.maybe_capture(st.frame_generation, st.width, st.height, &st.rgba);
+        }
+    }
+
+    /// Executes a saved command snippet / keystroke macro asynchronously with `Esc` cancellation.
+    pub fn run_snippet_macro(&mut self, rt_handle: &tokio::runtime::Handle, body: &str) -> usize {
+        self.cancel_typing();
+        let steps = parse_macro_steps(body, 4096);
+        let step_count = steps.len();
+        if step_count == 0 {
+            return 0;
+        }
+
+        self.release_all_input();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        self.typing_cancel = Arc::clone(&cancel);
+        self.typing_active = Arc::clone(&active);
+
+        let sender = self.input_sender.clone();
+        if let Ok(mut st) = self.shared.lock() {
+            st.push_log(format!("Running snippet macro ({step_count} step(s))"));
+        }
+
+        rt_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let mut db = Database::new();
+            'outer: for step in steps {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                match step {
+                    MacroStep::SleepMs(ms) => {
+                        let chunks = (ms / 50).max(1);
+                        let rem = ms % 50;
+                        for _ in 0..chunks {
+                            if cancel.load(Ordering::Relaxed) {
+                                break 'outer;
+                            }
+                            tokio::time::sleep(Duration::from_millis(ms.min(50))).await;
+                        }
+                        if rem > 0 && !cancel.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(rem)).await;
+                        }
+                    }
+                    MacroStep::Keys(seq) => {
+                        let fast_path = db.apply(seq);
+                        if !fast_path.is_empty() {
+                            let mut pending = RdpInputEvent::FastPath(fast_path);
+                            loop {
+                                if cancel.load(Ordering::Relaxed) {
+                                    break 'outer;
+                                }
+                                match sender.try_send(pending) {
+                                    Ok(()) => break,
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(ev)) => {
+                                        pending = ev;
+                                        tokio::time::sleep(Duration::from_millis(6)).await;
+                                    }
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(4)).await;
+                    }
+                }
+            }
+            let release = db.release_all();
+            if !release.is_empty() {
+                let _ = sender.try_send(RdpInputEvent::FastPath(release));
+            }
+            active.store(false, Ordering::SeqCst);
+        });
+
+        step_count
     }
 
     /// Cancels any active asynchronous "Paste as Keystrokes" typing job.

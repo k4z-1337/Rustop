@@ -573,6 +573,12 @@ pub struct LocalResourcesSettings {
     pub audio_playback: AudioPlaybackSetting,
     pub audio_quality: AudioQualitySetting,
     pub audio_recording: bool,
+    /// Optional local microphone device name/ID (`""` = follow system default microphone).
+    pub audio_input_device: String,
+    /// Optional local speaker/output device name/ID (`""` = follow system default speaker).
+    pub audio_output_device: String,
+    /// Advertise multi-device audio endpoints (`RDPAUDIO`) so Windows 11 / Server 2025 sees real device names.
+    pub redirect_multiple_audio_devices: bool,
     pub keyboard_hook: KeyboardHookMode,
     pub redirect_clipboard: bool,
     pub redirect_printers: bool,
@@ -589,7 +595,10 @@ impl Default for LocalResourcesSettings {
         Self {
             audio_playback: AudioPlaybackSetting::PlayOnThisComputer,
             audio_quality: AudioQualitySetting::High,
-            audio_recording: false,
+            audio_recording: true,
+            audio_input_device: String::new(),
+            audio_output_device: String::new(),
+            redirect_multiple_audio_devices: true,
             keyboard_hook: KeyboardHookMode::OnlyWhenFullscreen,
             redirect_clipboard: true,
             redirect_printers: false,
@@ -715,6 +724,8 @@ impl Default for GatewaySettings {
 pub struct WireGuardSettings {
     /// Whether this connection routes through the configured WireGuard tunnel.
     pub enabled: bool,
+    /// Optional ID of a reusable named tunnel in `ProfileStore.wireguard_tunnels`.
+    pub saved_tunnel_id: Option<Uuid>,
     /// Original `.conf` filename or friendly label (e.g. `mullvad-us.conf`).
     pub config_name: String,
     /// Local interface CIDR address(es) from `[Interface] Address`.
@@ -739,6 +750,7 @@ impl Default for WireGuardSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            saved_tunnel_id: None,
             config_name: String::new(),
             addresses: Vec::new(),
             dns: Vec::new(),
@@ -779,6 +791,87 @@ impl WireGuardSettings {
     }
 }
 
+/// A reusable named WireGuard tunnel saved once and selectable from any RDP profile.
+/// PrivateKey & PresharedKey live strictly in the OS Keyring under `wgtun_priv:<id>` / `wgtun_psk:<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedWireGuardTunnel {
+    pub id: Uuid,
+    pub name: String,
+    pub settings: WireGuardSettings,
+}
+
+impl Default for SavedWireGuardTunnel {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: String::new(),
+            settings: WireGuardSettings::default(),
+        }
+    }
+}
+
+impl SavedWireGuardTunnel {
+    pub fn display_label(&self) -> String {
+        let name = self.name.trim();
+        let ep = self.settings.endpoint.trim();
+        if name.is_empty() {
+            self.settings.display_summary()
+        } else if ep.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}  •  {ep}")
+        }
+    }
+}
+
+/// Built-in pure-Rust SSH Bastion / Jump Host local port-forwarding configuration.
+/// Passwords & private key passphrases stay strictly in OS Keyring (`ssh_pass:<id>`, `ssh_keypass:<id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshJumpSettings {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub key_path: String,
+}
+
+impl Default for SshJumpSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            key_path: String::new(),
+        }
+    }
+}
+
+impl SshJumpSettings {
+    pub fn is_configured(&self) -> bool {
+        !self.host.trim().is_empty() && !self.username.trim().is_empty()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.is_configured()
+    }
+
+    pub fn display_summary(&self) -> String {
+        let host = self.host.trim();
+        let user = self.username.trim();
+        if host.is_empty() {
+            return String::new();
+        }
+        if self.port == 22 {
+            format!("{user}@{host}")
+        } else {
+            format!("{user}@{host}:{}", self.port)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdvancedSettings {
@@ -794,6 +887,7 @@ pub struct AdvancedSettings {
     pub vm_id: String,
     pub gateway: GatewaySettings,
     pub wireguard: WireGuardSettings,
+    pub ssh_jump: SshJumpSettings,
     pub connection_timeout_secs: u64,
 }
 
@@ -812,6 +906,7 @@ impl Default for AdvancedSettings {
             vm_id: String::new(),
             gateway: GatewaySettings::default(),
             wireguard: WireGuardSettings::default(),
+            ssh_jump: SshJumpSettings::default(),
             connection_timeout_secs: 30,
         }
     }
@@ -902,6 +997,12 @@ pub struct ProfileStore {
     pub mask_addresses: bool,
     /// Optional Application Lock (Windows Hello / Master PIN + Idle Auto-Lock).
     pub lock: crate::lock::LockSettings,
+    /// When enabled on Windows, clicking the tray button keeps Rustop & live sessions running in the notification tray.
+    pub minimize_to_tray: bool,
+    /// Reusable named WireGuard tunnels selectable across profiles.
+    pub wireguard_tunnels: Vec<SavedWireGuardTunnel>,
+    /// Reusable command snippets & keystroke macros (`Keys ▾` & `Ctrl+Alt+K`).
+    pub snippets: Vec<crate::snippets::CommandSnippet>,
     pub recent_computers: Vec<String>,
     pub profiles: Vec<ConnectionProfile>,
 }
@@ -915,6 +1016,9 @@ impl Default for ProfileStore {
             protect_from_capture: false,
             mask_addresses: false,
             lock: crate::lock::LockSettings::default(),
+            minimize_to_tray: false,
+            wireguard_tunnels: Vec::new(),
+            snippets: crate::snippets::default_snippets(),
             recent_computers: Vec::new(),
             profiles: Vec::new(),
         }
@@ -1122,6 +1226,7 @@ impl ProfileStore {
     pub fn clear_all_stored_connections(&mut self) {
         self.profiles.clear();
         self.recent_computers.clear();
+        self.wireguard_tunnels.clear();
         let cache_dir = Self::cache_dir();
         if let Ok(entries) = fs::read_dir(cache_dir) {
             for entry in entries.flatten() {

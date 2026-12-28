@@ -73,10 +73,10 @@ Classic Windows Remote Desktop Connection (`mstsc.exe`) nailed simplicity — op
 |---|---|
 | **General & Profiles** | Saved named profiles with favorites & groups, recent computers dropdown, full `.rdp` import/export (including Windows UTF-16LE BOM `.rdp` files), OS Keyring credential storage |
 | **Display** | Classic resolution slider (`640×480` → `4K` → `Full Screen`), custom `W×H`, HiDPI scale factor, 15/16/24/32-bit color depth, multi-monitor (`use multimon`), dynamic resize (`MS-RDPEDISP`), Fit Window (`smart sizing`), 1:1 pixel mode, pinnable auto-hide connection bar |
-| **Local Resources** | Audio playback (local / remote / mute) & quality, microphone capture (`MS-RDPEAI`), keyboard hook modes, bidirectional native clipboard (Windows, macOS, Linux), printers & Windows Easy Print, smart cards, serial/parallel ports, PnP, drives & custom local folders (`RDPDR`) |
+| **Local Resources** | Audio playback (local / remote / mute) & quality, **Microphone Passthrough (`MS-RDPEAI`)** with live local microphone/speaker device selector & **Windows 11 Multi-Device Audio Endpoints (`RDPAUDIO`)**, one-click `Mic` toggle on compact launcher & live sessions, keyboard hook modes, bidirectional native clipboard (Windows, macOS, Linux), printers & Windows Easy Print, smart cards, serial/parallel ports, PnP, drives & custom local folders (`RDPDR`) |
 | **Experience** | Connection speed presets (Auto-detect, Modem, Broadband, Satellite, WAN, LAN), all 6 classic visual performance flags, persistent EGFX bitmap caching, automatic reconnection, EGFX / H.264 pipeline, bulk compression |
 | **Advanced & Enterprise** | NLA / CredSSP / TLS, Server Authentication modes (*Warn me* with X.509 SHA-256 TOFU pinning & MITM change warning, *Do not connect* strict CA verification, *Connect without warning*), **RD Gateway** (`MS-TSGU` & `MS-RPCH`), `/admin`, Restricted Admin, Remote Credential Guard, Alternate Shell, Load Balance Info, Hyper-V VMConnect |
-| **Active Session Extras** | Multi-session tabs, flat draggable/shrinkable fullscreen connection bar with live RTT & FPS telemetry, **Quick-Switch Command Palette (`Ctrl+Alt+K`)**, **Paste as Keystrokes (`Ctrl+Alt+V`)** for lock screens & UAC, **Instant Screenshot to Clipboard (`Ctrl+Alt+S`)** + lossless PNG save, **Drag-and-Drop File Transfer** directly onto live RDP sessions, **Built-in Userspace WireGuard Tunnel** (`.conf` drop, zero admin/OS VPN changes, sleep-aware auto-reconnect), **Screen Capture Shield (`Ctrl+Alt+P`)** + IP masking, **Windows Hello / Master PIN App Lock (`Ctrl+Alt+L`)** with Idle Auto-Lock, native Windows Taskbar Jump List, TCP **Ping**, and **Wake-on-LAN** |
+| **Active Session Extras** | Multi-session tabs, **Live Multi-Session Wall View (`Ctrl+Alt+G`)**, flat draggable/shrinkable fullscreen connection bar with live RTT & FPS telemetry, **Quick-Switch Command Palette (`Ctrl+Alt+K`)**, **Command Snippets & Keystroke Macros** (`{ENTER}`, `{TAB}`, `{WAIT:ms}`, `{WIN+R}`), **Paste as Keystrokes (`Ctrl+Alt+V`)**, **Instant Screenshot to Clipboard (`Ctrl+Alt+S`)** + **Pure-Rust Clip Recorder (`Ctrl+Alt+R` → GIF)**, **Drag-and-Drop File Transfer**, **Reusable Named WireGuard Tunnels** & **Built-in Pure-Rust SSH Bastion / Jump Host**, **“Wait for Reboot” Watchdog & Live Online Badges**, **Encrypted Vault Backup (`.rustopvault` — Argon2id + AES-256-GCM)**, **Screen Capture Shield (`Ctrl+Alt+P`)** + IP masking, **Windows Hello / Master PIN App Lock (`Ctrl+Alt+L`)**, **Native Windows System Tray Keep-Alive** & Taskbar Jump List, TCP **Ping**, and **Wake-on-LAN** |
 
 ---
 
@@ -104,9 +104,11 @@ rustop --list-profiles
 | Shortcut | Action |
 |---|---|
 | `Enter` (Launcher) | Connect immediately |
-| `Ctrl+Alt+K` | Quick-Switch Command Palette (jump tabs, saved profiles, or actions) |
+| `Ctrl+Alt+K` | Quick-Switch Command Palette (jump tabs, saved profiles, snippets, or actions) |
+| `Ctrl+Alt+G` | Live Multi-Session Wall View (all open desktops side-by-side) |
 | `Ctrl+Alt+V` (Session) | Paste clipboard text as hardware keystrokes (works on lock screens & UAC; `Esc` cancels) |
 | `Ctrl+Alt+S` (Session) | Instant Screenshot straight to OS clipboard |
+| `Ctrl+Alt+R` (Session) | Start / Stop Pure-Rust Session Clip Recording (`.gif`) |
 | `Ctrl+Alt+Enter` (Session) | Toggle Full Screen |
 | `Ctrl+Alt+P` | Toggle Screen Capture Shield (black out window from OBS/Discord/screenshots) |
 | `Ctrl+Alt+L` | Lock Rustop immediately (Windows Hello / Master PIN) |

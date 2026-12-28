@@ -1,5 +1,6 @@
 pub mod launcher;
 pub mod viewer;
+pub mod wall;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,14 +19,25 @@ use crate::keymap::{
 };
 use crate::lock::{prompt_windows_hello, windows_hello_available};
 use crate::privacy::{apply_capture_protection, mask_host, safe_window_title};
-use crate::profile::{ConnectionProfile, ProfileStore, ScalingMode, ThemePreference};
+use crate::profile::{
+    ConnectionProfile, ProfileStore, SavedWireGuardTunnel, ScalingMode, ThemePreference,
+};
 use crate::rdp_file::{export_rdp_file, import_rdp_file};
+use crate::recorder::persist_recording;
 use crate::session::{
     ActiveSession, CertTrustDecision, CertTrustPrompt, SessionCredentials, SessionState,
-    classify_auth_failure,
+    classify_auth_failure, list_local_audio_devices,
 };
+use crate::snippets::CommandSnippet;
+use crate::ssh_tunnel::{SshJumpSecrets, probe_ssh_tunnel};
+use crate::tray::{SystemTray, TrayAction, TrayProfileItem, set_main_windows_visible};
 use crate::ui::launcher::{COMPACT_SIZE, EXPANDED_SIZE, LauncherAction, LauncherState};
 use crate::ui::viewer::{ViewerAction, show_session_viewer};
+use crate::ui::wall::{WallAction, show_wall_view};
+use crate::vault::{export_vault_file, import_vault_file};
+use crate::watchdog::{
+    OnlineStatus, ProbeUpdate, RebootReadyEvent, RebootWatchdog, spawn_profile_status_probes,
+};
 use crate::win_hook::{HookCaptureMode, SystemKeyboardHook};
 use crate::wireguard::{WireGuardSecrets, parse_wireguard_conf, probe_wireguard_tunnel};
 use crate::wol::{probe_tcp_latency, send_wake_on_lan};
@@ -36,6 +48,7 @@ const CERT_PROMPT_SIZE: [f32; 2] = [476.0, 395.0];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Launcher,
+    Wall,
     Session(Uuid),
 }
 
@@ -46,6 +59,7 @@ struct PendingCredentialPrompt {
     password: String,
     gateway_password: String,
     wireguard_secrets: WireGuardSecrets,
+    ssh_secrets: SshJumpSecrets,
     show_password: bool,
     save_to_keyring: bool,
     needs_gateway_password: bool,
@@ -71,8 +85,32 @@ pub struct RustopApp {
     show_trusted_certs_modal: bool,
     show_help_modal: bool,
     show_lock_settings_modal: bool,
+    show_snippets_modal: bool,
+    show_vault_modal: bool,
     show_clear_data_confirm: bool,
     public_mode: bool,
+
+    // Command Snippets editor state
+    snippet_edit_name: String,
+    snippet_edit_body: String,
+    snippet_edit_desc: String,
+
+    // Encrypted .rustopvault Backup / Transfer modal state
+    vault_passphrase: String,
+    vault_confirm_pass: String,
+    vault_include_secrets: bool,
+    vault_status: Option<(bool, String)>,
+
+    // Live Online / Latency Probes & "Wait for Reboot" Watchdog
+    probe_tx: std::sync::mpsc::Sender<ProbeUpdate>,
+    probe_rx: std::sync::mpsc::Receiver<ProbeUpdate>,
+    reboot_tx: std::sync::mpsc::Sender<RebootReadyEvent>,
+    reboot_rx: std::sync::mpsc::Receiver<RebootReadyEvent>,
+    reboot_watch: Option<RebootWatchdog>,
+
+    // Native System Tray (Windows Shell_NotifyIconW keep-alive & quick-connect)
+    tray: SystemTray,
+    hidden_to_tray: bool,
 
     // Quick-Switch Command Palette (Ctrl+Alt+K)
     show_quick_switch: bool,
@@ -117,11 +155,13 @@ pub struct RustopApp {
     // Remembers windowed session size so exiting Full Screen restores cleanly instead of reverting to compact launcher size
     last_windowed_session_size: Vec2,
 
-    // Async TCP ping & WireGuard probe result channels
+    // Async TCP ping, WireGuard, & SSH bastion probe result channels
     ping_tx: std::sync::mpsc::Sender<(bool, String)>,
     ping_rx: std::sync::mpsc::Receiver<(bool, String)>,
     wg_test_tx: std::sync::mpsc::Sender<(bool, String)>,
     wg_test_rx: std::sync::mpsc::Receiver<(bool, String)>,
+    ssh_test_tx: std::sync::mpsc::Sender<(bool, String)>,
+    ssh_test_rx: std::sync::mpsc::Receiver<(bool, String)>,
 
     // One-shot startup auto-connect (for `rustop /v:...` or `rustop file.rdp`)
     startup_auto_connect: bool,
@@ -199,6 +239,9 @@ impl RustopApp {
         let (wg_test_tx, wg_test_rx) = std::sync::mpsc::channel();
         let (hello_tx, hello_rx) = std::sync::mpsc::channel();
         let (hello_avail_tx, hello_avail_rx) = std::sync::mpsc::channel();
+        let (ssh_test_tx, ssh_test_rx) = std::sync::mpsc::channel();
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let (reboot_tx, reboot_rx) = std::sync::mpsc::channel();
         {
             let ctx_probe = cc.egui_ctx.clone();
             std::thread::spawn(move || {
@@ -208,10 +251,11 @@ impl RustopApp {
             });
         }
         let kbd_hook = SystemKeyboardHook::new(cc.egui_ctx.clone());
+        let tray = SystemTray::new(cc.egui_ctx.clone());
         let initial_protect = store.protect_from_capture;
         let start_locked = store.lock.is_actively_configured();
 
-        Ok(Self {
+        let mut app = Self {
             rt,
             store,
             trusted_certs,
@@ -224,8 +268,24 @@ impl RustopApp {
             show_trusted_certs_modal: false,
             show_help_modal: false,
             show_lock_settings_modal: false,
+            show_snippets_modal: false,
+            show_vault_modal: false,
             show_clear_data_confirm: false,
             public_mode: cli.public_mode,
+            snippet_edit_name: String::new(),
+            snippet_edit_body: String::new(),
+            snippet_edit_desc: String::new(),
+            vault_passphrase: String::new(),
+            vault_confirm_pass: String::new(),
+            vault_include_secrets: true,
+            vault_status: None,
+            probe_tx,
+            probe_rx,
+            reboot_tx,
+            reboot_rx,
+            reboot_watch: None,
+            tray,
+            hidden_to_tray: false,
             show_quick_switch: false,
             quick_switch_query: String::new(),
             quick_switch_selected: 0,
@@ -260,9 +320,264 @@ impl RustopApp {
             ping_rx,
             wg_test_tx,
             wg_test_rx,
+            ssh_test_tx,
+            ssh_test_rx,
             startup_auto_connect,
             kbd_hook,
-        })
+        };
+        app.sync_tray_menu();
+        if !app.public_mode && !app.store.profiles.is_empty() {
+            app.refresh_online_statuses(&cc.egui_ctx);
+        }
+        Ok(app)
+    }
+
+    fn sync_tray_menu(&self) {
+        let mask = self.store.mask_addresses;
+        let mut sorted = self.store.profiles.clone();
+        sorted.sort_by(|a, b| {
+            b.favorite
+                .cmp(&a.favorite)
+                .then_with(|| b.last_connected.cmp(&a.last_connected))
+        });
+        let items: Vec<TrayProfileItem> = sorted
+            .into_iter()
+            .take(8)
+            .map(|p| {
+                let raw = p.display_title();
+                let label = if mask { mask_host(&raw) } else { raw };
+                TrayProfileItem { id: p.id, label }
+            })
+            .collect();
+        self.tray
+            .update_menu(items, self.store.lock.is_actively_configured());
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if !self.tray.is_supported() {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            return;
+        }
+        for s in &mut self.sessions {
+            s.release_all_input();
+        }
+        self.kbd_hook.set_mode(HookCaptureMode::Off);
+        self.hidden_to_tray = true;
+        set_main_windows_visible(false);
+    }
+
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_to_tray = false;
+        set_main_windows_visible(true);
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        if self.store.protect_from_capture {
+            self.capture_reapply_frames = 3;
+        }
+    }
+
+    fn refresh_online_statuses(&mut self, ctx: &egui::Context) {
+        let profiles = self.store.profiles.clone();
+        for p in &profiles {
+            if !p.advanced.wireguard.is_active() && !p.advanced.ssh_jump.is_active() {
+                self.launcher
+                    .online_statuses
+                    .insert(p.id, OnlineStatus::Checking);
+            }
+        }
+        let ctx_c = ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_c.request_repaint());
+        spawn_profile_status_probes(self.rt.handle(), profiles, self.probe_tx.clone(), repaint);
+    }
+
+    fn start_reboot_watch(
+        &mut self,
+        ctx: &egui::Context,
+        session_id: Option<Uuid>,
+        profile: ConnectionProfile,
+    ) {
+        if let Some(old) = self.reboot_watch.take() {
+            old.cancel();
+        }
+        let creds = self.credentials_for_profile(&profile);
+        let label = if self.store.mask_addresses {
+            "Protected Host".to_owned()
+        } else {
+            profile.display_title()
+        };
+        let ctx_c = ctx.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_c.request_repaint());
+        let watch = RebootWatchdog::start(
+            self.rt.handle(),
+            session_id,
+            profile,
+            label.clone(),
+            creds.wireguard_secrets,
+            creds.ssh_secrets,
+            self.reboot_tx.clone(),
+            repaint,
+        );
+        self.reboot_watch = Some(watch);
+        self.show_toast(
+            ctx,
+            true,
+            format!("Watching '{label}' — will auto-reconnect as soon as it's back online."),
+        );
+    }
+
+    fn toggle_recording_for_session(&mut self, ctx: &egui::Context, sid: Uuid) {
+        let is_rec = self
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .is_some_and(ActiveSession::is_recording);
+
+        if is_rec {
+            let stop_res = self
+                .sessions
+                .iter_mut()
+                .find(|s| s.id == sid)
+                .map(|s| (s.title.clone(), s.stop_recording()));
+            if let Some((title, res)) = stop_res {
+                match res {
+                    Ok(finished) => {
+                        let safe_title =
+                            title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+                        let default_name = format!(
+                            "rustop_clip_{}_{}.gif",
+                            safe_title,
+                            chrono::Local::now().format("%Y%m%d_%H%M%S")
+                        );
+                        if let Some(dst) = rfd::FileDialog::new()
+                            .add_filter("Animated GIF Clip", &["gif"])
+                            .set_file_name(&default_name)
+                            .save_file()
+                        {
+                            match persist_recording(&finished.temp_path, &dst) {
+                                Ok(()) => {
+                                    let fname = dst
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("clip.gif");
+                                    self.show_toast(
+                                        ctx,
+                                        true,
+                                        format!(
+                                            "Saved clip ({}s, {} frames) → {fname}",
+                                            finished.duration.as_secs().max(1),
+                                            finished.frame_count
+                                        ),
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = std::fs::remove_file(&finished.temp_path);
+                                    self.show_toast(
+                                        ctx,
+                                        false,
+                                        format!("Could not save clip: {err}"),
+                                    );
+                                }
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&finished.temp_path);
+                            self.show_toast(ctx, true, "Recording discarded.");
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast(ctx, false, format!("Recording error: {err}"));
+                    }
+                }
+            }
+        } else if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
+            match session.start_recording() {
+                Ok(()) => {
+                    self.show_toast(
+                        ctx,
+                        true,
+                        "Recording remote desktop clip... (Ctrl+Alt+R to stop & save)",
+                    );
+                }
+                Err(err) => {
+                    self.show_toast(ctx, false, format!("Could not start recording: {err}"));
+                }
+            }
+        }
+    }
+
+    fn toggle_wall_view(&mut self, ctx: &egui::Context) {
+        if self.sessions.is_empty() {
+            self.show_toast(
+                ctx,
+                false,
+                "Open at least one RDP session to use Wall View.",
+            );
+            return;
+        }
+        match self.active_view {
+            ActiveView::Wall => {
+                if let Some(first) = self.sessions.first() {
+                    self.active_view = ActiveView::Session(first.id);
+                }
+            }
+            ActiveView::Session(_) | ActiveView::Launcher => {
+                if self.is_fullscreen {
+                    self.exit_fullscreen_to_windowed(ctx, None);
+                }
+                self.active_view = ActiveView::Wall;
+            }
+        }
+        self.sync_window_title(ctx);
+    }
+
+    fn run_snippet_for_session(&mut self, ctx: &egui::Context, sid: Uuid, body: &str) {
+        let rt_handle = self.rt.handle().clone();
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
+            let steps = session.run_snippet_macro(&rt_handle, body);
+            if steps > 0 {
+                self.show_toast(
+                    ctx,
+                    true,
+                    format!("Running snippet ({steps} steps — Esc to stop)"),
+                );
+            }
+        }
+    }
+
+    fn toggle_microphone_for_session(&mut self, ctx: &egui::Context, sid: Uuid) {
+        let new_state = if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
+            session.profile.local_resources.audio_recording =
+                !session.profile.local_resources.audio_recording;
+            let on = session.profile.local_resources.audio_recording;
+            if let Some(saved) = self
+                .store
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == session.profile.id)
+            {
+                saved.local_resources.audio_recording = on;
+            }
+            if self.launcher.draft.id == session.profile.id {
+                self.launcher.draft.local_resources.audio_recording = on;
+            }
+            Some(on)
+        } else {
+            None
+        };
+        if let Some(on) = new_state {
+            if !self.public_mode {
+                let _ = self.store.save_default();
+            }
+            self.reconnect_session_in_place(ctx, sid, 0, true);
+            self.show_toast(
+                ctx,
+                true,
+                if on {
+                    "Microphone Passthrough ON — reconnecting to attach local mic to Windows..."
+                } else {
+                    "Microphone Passthrough OFF — reconnecting..."
+                },
+            );
+        }
     }
 
     fn show_toast(&mut self, ctx: &egui::Context, ok: bool, msg: impl Into<String>) {
@@ -311,12 +626,17 @@ impl RustopApp {
         self.show_quick_switch = false;
         self.show_help_modal = false;
         self.show_lock_settings_modal = false;
+        self.show_snippets_modal = false;
+        self.show_vault_modal = false;
         self.show_trusted_certs_modal = false;
         self.show_clear_data_confirm = false;
         self.kbd_hook.set_mode(HookCaptureMode::Off);
         let _ = self.kbd_hook.drain_events();
         for s in &mut self.sessions {
             s.release_all_input();
+            if let Some(rec) = s.recorder.take() {
+                rec.abort();
+            }
         }
         if from_idle && self.store.lock.disconnect_on_idle_lock {
             if let Some(mut conn) = self.connecting_session.take() {
@@ -414,26 +734,58 @@ impl RustopApp {
                     String::new()
                 }
             });
-        let wireguard_secrets = WireGuardSecrets {
-            private_key: CredentialStore::get_wg_private_key(profile.id).unwrap_or_else(|| {
+        let wg_priv = profile
+            .advanced
+            .wireguard
+            .saved_tunnel_id
+            .and_then(CredentialStore::get_wg_tunnel_private_key)
+            .or_else(|| CredentialStore::get_wg_private_key(profile.id))
+            .unwrap_or_else(|| {
                 if matches_draft {
                     self.launcher.wg_secrets.private_key.clone()
                 } else {
                     String::new()
                 }
-            }),
-            preshared_key: CredentialStore::get_wg_preshared_key(profile.id).unwrap_or_else(|| {
+            });
+        let wg_psk = profile
+            .advanced
+            .wireguard
+            .saved_tunnel_id
+            .and_then(CredentialStore::get_wg_tunnel_preshared_key)
+            .or_else(|| CredentialStore::get_wg_preshared_key(profile.id))
+            .unwrap_or_else(|| {
                 if matches_draft {
                     self.launcher.wg_secrets.preshared_key.clone()
                 } else {
                     String::new()
                 }
+            });
+        let ssh_secrets = SshJumpSecrets {
+            password: CredentialStore::get_ssh_password(profile.id).unwrap_or_else(|| {
+                if matches_draft {
+                    self.launcher.ssh_secrets.password.clone()
+                } else {
+                    String::new()
+                }
             }),
+            key_passphrase: CredentialStore::get_ssh_key_passphrase(profile.id).unwrap_or_else(
+                || {
+                    if matches_draft {
+                        self.launcher.ssh_secrets.key_passphrase.clone()
+                    } else {
+                        String::new()
+                    }
+                },
+            ),
         };
         SessionCredentials {
             rdp_password,
             gateway_password,
-            wireguard_secrets,
+            wireguard_secrets: WireGuardSecrets {
+                private_key: wg_priv,
+                preshared_key: wg_psk,
+            },
+            ssh_secrets,
         }
     }
 
@@ -465,14 +817,7 @@ impl RustopApp {
         {
             if manual_trigger {
                 self.close_session(ctx, sid);
-                self.initiate_connect(
-                    ctx,
-                    profile,
-                    creds.rdp_password,
-                    creds.gateway_password,
-                    creds.wireguard_secrets,
-                    None,
-                );
+                self.initiate_connect(ctx, profile, creds, None);
             } else {
                 self.sessions[idx].auto_reconnect_next_at = None;
                 self.sessions[idx].auto_reconnect_cancelled = true;
@@ -629,6 +974,7 @@ impl RustopApp {
             let _ = self.store.save_default();
             sync_jump_list(&self.store);
         }
+        self.sync_tray_menu();
         self.sync_window_title(ctx);
     }
 
@@ -642,6 +988,7 @@ impl RustopApp {
                     .iter()
                     .find(|s| s.id == sid)
                     .map(|s| s.title.as_str()),
+                ActiveView::Wall => Some("Wall View"),
                 ActiveView::Launcher => None,
             };
             safe_window_title(
@@ -670,6 +1017,9 @@ impl RustopApp {
 
     fn clear_all_stored_data(&mut self, ctx: &egui::Context) {
         let mut ids: Vec<Uuid> = self.store.profiles.iter().map(|p| p.id).collect();
+        for tun in &self.store.wireguard_tunnels {
+            ids.push(tun.id);
+        }
         if !ids.contains(&self.launcher.draft.id) {
             ids.push(self.launcher.draft.id);
         }
@@ -678,6 +1028,7 @@ impl RustopApp {
         self.store.clear_all_stored_connections();
         let _ = self.store.save_default();
         clear_jump_list();
+        self.sync_tray_menu();
 
         if let Ok(mut certs) = self.trusted_certs.lock() {
             certs.entries.clear();
@@ -692,6 +1043,9 @@ impl RustopApp {
         self.launcher.wg_paste_input.clear();
         self.launcher.wg_show_paste_box = false;
         self.launcher.wg_test_status = None;
+        self.launcher.ssh_secrets = SshJumpSecrets::default();
+        self.launcher.ssh_test_status = None;
+        self.launcher.online_statuses.clear();
         self.launcher.password_loaded_from_keyring = false;
         self.launcher.ping_status = None;
         self.launcher.status_banner = Some((
@@ -722,7 +1076,9 @@ impl RustopApp {
             COMPACT_SIZE
         } else if self.launcher.show_options {
             EXPANDED_SIZE
-        } else if self.launcher.draft.advanced.wireguard.is_active() {
+        } else if self.launcher.draft.advanced.wireguard.is_active()
+            || self.launcher.draft.advanced.ssh_jump.is_active()
+        {
             [COMPACT_SIZE[0], COMPACT_SIZE[1] + 24.0]
         } else {
             COMPACT_SIZE
@@ -785,9 +1141,7 @@ impl RustopApp {
         &mut self,
         ctx: &egui::Context,
         profile: ConnectionProfile,
-        rdp_password: String,
-        gateway_password: String,
-        wireguard_secrets: WireGuardSecrets,
+        creds: SessionCredentials,
         error_message: Option<String>,
     ) {
         let (host, _) = profile.general.resolved_host_port();
@@ -796,11 +1150,24 @@ impl RustopApp {
                 Some((false, "Enter a remote computer name first.".to_owned()));
             return;
         }
-        if profile.advanced.wireguard.is_active() && wireguard_secrets.private_key.trim().is_empty()
+        if profile.advanced.wireguard.is_active()
+            && creds.wireguard_secrets.private_key.trim().is_empty()
         {
             self.launcher.status_banner = Some((
                 false,
-                "WireGuard PrivateKey is missing — open Options → WireGuard and reload your .conf file."
+                "WireGuard PrivateKey is missing — open Options → Tunnels and reload your .conf file."
+                    .to_owned(),
+            ));
+            return;
+        }
+        if !profile.advanced.wireguard.is_active()
+            && profile.advanced.ssh_jump.is_active()
+            && profile.advanced.ssh_jump.key_path.trim().is_empty()
+            && creds.ssh_secrets.password.is_empty()
+        {
+            self.launcher.status_banner = Some((
+                false,
+                "SSH Jump Host needs a private key or password — check Options → Tunnels."
                     .to_owned(),
             ));
             return;
@@ -809,13 +1176,13 @@ impl RustopApp {
         let needs_gw_pw = profile.advanced.gateway.mode != crate::profile::GatewayMode::DoNotUse
             && !profile.advanced.gateway.hostname.trim().is_empty()
             && !profile.advanced.gateway.use_same_credentials
-            && gateway_password.is_empty();
+            && creds.gateway_password.is_empty();
 
         // Classic mstsc.exe flow: prompt cleanly in the compact window whenever credentials are missing or failed
         if error_message.is_some()
             || profile.general.always_prompt_credentials
             || (profile.advanced.enable_nla
-                && (rdp_password.is_empty() || profile.general.username.trim().is_empty()))
+                && (creds.rdp_password.is_empty() || profile.general.username.trim().is_empty()))
             || needs_gw_pw
         {
             self.pending_cred_prompt = Some(PendingCredentialPrompt {
@@ -824,10 +1191,11 @@ impl RustopApp {
                 password: if error_message.is_some() {
                     String::new()
                 } else {
-                    rdp_password
+                    creds.rdp_password
                 },
-                gateway_password,
-                wireguard_secrets,
+                gateway_password: creds.gateway_password,
+                wireguard_secrets: creds.wireguard_secrets,
+                ssh_secrets: creds.ssh_secrets,
                 show_password: false,
                 save_to_keyring: profile.general.save_credentials && !self.public_mode,
                 needs_gateway_password: needs_gw_pw,
@@ -839,15 +1207,7 @@ impl RustopApp {
             return;
         }
 
-        self.start_connecting_session(
-            ctx,
-            profile,
-            SessionCredentials {
-                rdp_password,
-                gateway_password,
-                wireguard_secrets,
-            },
-        );
+        self.start_connecting_session(ctx, profile, creds);
     }
 
     /// Starts the background RDP handshake while keeping the compact mstsc window open.
@@ -966,14 +1326,9 @@ impl RustopApp {
 
                     // 1:1 mstsc.exe behavior: wrong username/password immediately re-opens credential prompt!
                     if let Some(friendly_auth_msg) = classify_auth_failure(&err_msg) {
-                        self.initiate_connect(
-                            ctx,
-                            profile,
-                            String::new(),
-                            self.launcher.gateway_password_input.clone(),
-                            self.launcher.wg_secrets.clone(),
-                            Some(friendly_auth_msg),
-                        );
+                        let mut creds = self.credentials_for_profile(&profile);
+                        creds.rdp_password.clear();
+                        self.initiate_connect(ctx, profile, creds, Some(friendly_auth_msg));
                     } else {
                         self.launcher.status_banner = Some((false, err_msg));
                         let sz = self.desired_launcher_size();
@@ -1070,6 +1425,16 @@ impl RustopApp {
             } else {
                 let _ = CredentialStore::delete_wg_preshared_key(p.id);
             }
+            if !self.launcher.ssh_secrets.password.is_empty() {
+                let _ =
+                    CredentialStore::set_ssh_password(p.id, &self.launcher.ssh_secrets.password);
+            }
+            if !self.launcher.ssh_secrets.key_passphrase.is_empty() {
+                let _ = CredentialStore::set_ssh_key_passphrase(
+                    p.id,
+                    &self.launcher.ssh_secrets.key_passphrase,
+                );
+            }
         }
 
         match self.store.save_default() {
@@ -1077,6 +1442,7 @@ impl RustopApp {
                 if !self.public_mode {
                     sync_jump_list(&self.store);
                 }
+                self.sync_tray_menu();
                 self.launcher.status_banner =
                     Some((true, format!("Saved profile '{}'.", p.display_title())));
             }
@@ -1126,7 +1492,16 @@ impl RustopApp {
                     }
                     let pw = self.launcher.password_input.clone();
                     let gw_pw = self.launcher.gateway_password_input.clone();
-                    let wg_sec = self.launcher.wg_secrets.clone();
+                    let mut wg_sec = self.launcher.wg_secrets.clone();
+                    if wg_sec.private_key.is_empty()
+                        && let Some(tid) = profile.advanced.wireguard.saved_tunnel_id
+                        && let Some(k) = CredentialStore::get_wg_tunnel_private_key(tid)
+                    {
+                        wg_sec.private_key = k;
+                        wg_sec.preshared_key =
+                            CredentialStore::get_wg_tunnel_preshared_key(tid).unwrap_or_default();
+                    }
+                    let ssh_sec = self.launcher.ssh_secrets.clone();
                     if profile.general.save_credentials && !self.public_mode && !pw.is_empty() {
                         if let Err(err) = CredentialStore::set_rdp_password(profile.id, &pw) {
                             warn!(%err, "Failed to save RDP password to OS Keyring");
@@ -1151,7 +1526,29 @@ impl RustopApp {
                             );
                         }
                     }
-                    self.initiate_connect(ctx, profile, pw, gw_pw, wg_sec, None);
+                    if profile.general.save_credentials && !self.public_mode {
+                        if !ssh_sec.password.is_empty() {
+                            let _ =
+                                CredentialStore::set_ssh_password(profile.id, &ssh_sec.password);
+                        }
+                        if !ssh_sec.key_passphrase.is_empty() {
+                            let _ = CredentialStore::set_ssh_key_passphrase(
+                                profile.id,
+                                &ssh_sec.key_passphrase,
+                            );
+                        }
+                    }
+                    self.initiate_connect(
+                        ctx,
+                        profile,
+                        SessionCredentials {
+                            rdp_password: pw,
+                            gateway_password: gw_pw,
+                            wireguard_secrets: wg_sec,
+                            ssh_secrets: ssh_sec,
+                        },
+                        None,
+                    );
                 }
                 LauncherAction::ComputerChanged => {
                     let typed_computer = self.launcher.draft.general.computer.clone();
@@ -1426,6 +1823,197 @@ impl RustopApp {
                             ctx_clone.request_repaint();
                         });
                     }
+                }
+                LauncherAction::SaveReusableWireGuardTunnel(name) => {
+                    let clean_name = if name.trim().is_empty() {
+                        "Saved WireGuard Tunnel".to_owned()
+                    } else {
+                        name.trim().to_owned()
+                    };
+                    let mut settings = self.launcher.draft.advanced.wireguard.clone();
+                    settings.enabled = true;
+                    settings.config_name = clean_name.clone();
+                    let existing_id = self
+                        .store
+                        .wireguard_tunnels
+                        .iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(&clean_name))
+                        .map(|t| t.id);
+                    let tid = existing_id.unwrap_or_else(Uuid::new_v4);
+                    settings.saved_tunnel_id = Some(tid);
+
+                    if !self.public_mode {
+                        let _ = CredentialStore::set_wg_tunnel_private_key(
+                            tid,
+                            &self.launcher.wg_secrets.private_key,
+                        );
+                        if !self.launcher.wg_secrets.preshared_key.is_empty() {
+                            let _ = CredentialStore::set_wg_tunnel_preshared_key(
+                                tid,
+                                &self.launcher.wg_secrets.preshared_key,
+                            );
+                        } else {
+                            let _ = CredentialStore::delete_wg_tunnel_preshared_key(tid);
+                        }
+                    }
+
+                    let tun = SavedWireGuardTunnel {
+                        id: tid,
+                        name: clean_name.clone(),
+                        settings: settings.clone(),
+                    };
+                    if let Some(ex) = self
+                        .store
+                        .wireguard_tunnels
+                        .iter_mut()
+                        .find(|t| t.id == tid)
+                    {
+                        *ex = tun;
+                    } else {
+                        self.store.wireguard_tunnels.push(tun);
+                    }
+                    self.launcher.draft.advanced.wireguard = settings;
+                    self.launcher.wg_save_tunnel_name.clear();
+                    self.launcher.wg_key_loaded_from_keyring = true;
+                    if !self.public_mode {
+                        let _ = self.store.save_default();
+                    }
+                    self.launcher.wg_test_status = Some((
+                        true,
+                        format!("Saved reusable WireGuard tunnel '{clean_name}'."),
+                    ));
+                }
+                LauncherAction::SelectReusableWireGuardTunnel(choice) => {
+                    if let Some(tid) = choice {
+                        if let Some(tun) = self
+                            .store
+                            .wireguard_tunnels
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .cloned()
+                        {
+                            let mut s = tun.settings;
+                            s.saved_tunnel_id = Some(tid);
+                            s.enabled = true;
+                            self.launcher.draft.advanced.wireguard = s;
+                            if let Some(k) = CredentialStore::get_wg_tunnel_private_key(tid) {
+                                self.launcher.wg_secrets.private_key = k;
+                                self.launcher.wg_secrets.preshared_key =
+                                    CredentialStore::get_wg_tunnel_preshared_key(tid)
+                                        .unwrap_or_default();
+                                self.launcher.wg_key_loaded_from_keyring = true;
+                            } else {
+                                self.launcher.wg_secrets = WireGuardSecrets::default();
+                                self.launcher.wg_key_loaded_from_keyring = false;
+                            }
+                            self.launcher.wg_test_status =
+                                Some((true, format!("Selected saved tunnel '{}'.", tun.name)));
+                        }
+                    } else {
+                        self.launcher.draft.advanced.wireguard.saved_tunnel_id = None;
+                    }
+                    let sz = self.desired_launcher_size();
+                    self.ensure_compact_size(ctx, sz);
+                }
+                LauncherAction::DeleteReusableWireGuardTunnel(tid) => {
+                    self.store.wireguard_tunnels.retain(|t| t.id != tid);
+                    CredentialStore::delete_wg_tunnel_secrets(tid);
+                    for p in &mut self.store.profiles {
+                        if p.advanced.wireguard.saved_tunnel_id == Some(tid) {
+                            p.advanced.wireguard.saved_tunnel_id = None;
+                        }
+                    }
+                    if self.launcher.draft.advanced.wireguard.saved_tunnel_id == Some(tid) {
+                        self.launcher.draft.advanced.wireguard.saved_tunnel_id = None;
+                    }
+                    if !self.public_mode {
+                        let _ = self.store.save_default();
+                    }
+                    self.launcher.wg_test_status =
+                        Some((true, "Deleted saved WireGuard tunnel.".to_owned()));
+                }
+                LauncherAction::BrowseSshKeyFile => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("SSH Private Key", &["pem", "key", "ppk", "*"])
+                        .pick_file()
+                    {
+                        self.launcher.draft.advanced.ssh_jump.key_path =
+                            path.to_string_lossy().into_owned();
+                    }
+                }
+                LauncherAction::TestSshTunnel => {
+                    let ssh = self.launcher.draft.advanced.ssh_jump.clone();
+                    let sec = self.launcher.ssh_secrets.clone();
+                    let (target_host, target_port) =
+                        self.launcher.draft.general.resolved_host_port();
+                    let tx = self.ssh_test_tx.clone();
+                    let ctx_clone = ctx.clone();
+                    self.launcher.ssh_test_status =
+                        Some((true, "Testing SSH bastion connection...".to_owned()));
+                    self.rt.spawn(async move {
+                        let res = match probe_ssh_tunnel(
+                            &ssh,
+                            &sec,
+                            &target_host,
+                            target_port,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                        {
+                            Ok((ssh_rtt, Some(fwd_rtt))) => (
+                                true,
+                                format!(
+                                    "SSH login OK ({:.0} ms) → RDP port reachable ({:.0} ms)",
+                                    ssh_rtt.as_secs_f64() * 1000.0,
+                                    fwd_rtt.as_secs_f64() * 1000.0
+                                ),
+                            ),
+                            Ok((ssh_rtt, None)) => (
+                                true,
+                                format!("SSH login OK ({:.0} ms)", ssh_rtt.as_secs_f64() * 1000.0),
+                            ),
+                            Err(err) => (false, format!("{err:#}")),
+                        };
+                        let _ = tx.send(res);
+                        ctx_clone.request_repaint();
+                    });
+                }
+                LauncherAction::RefreshAudioDevices => {
+                    let (inputs, outputs) = list_local_audio_devices();
+                    self.launcher.audio_input_devices = inputs;
+                    self.launcher.audio_output_devices = outputs;
+                }
+                LauncherAction::RefreshOnlineStatuses => {
+                    self.refresh_online_statuses(ctx);
+                }
+                LauncherAction::WaitForReboot => {
+                    let prof = self.launcher.draft.clone();
+                    self.start_reboot_watch(ctx, None, prof);
+                }
+                LauncherAction::ToggleMicrophone => {
+                    self.launcher.draft.local_resources.audio_recording =
+                        !self.launcher.draft.local_resources.audio_recording;
+                    let on = self.launcher.draft.local_resources.audio_recording;
+                    if let Some(saved) = self
+                        .store
+                        .profiles
+                        .iter_mut()
+                        .find(|p| p.id == self.launcher.draft.id)
+                    {
+                        saved.local_resources.audio_recording = on;
+                        if !self.public_mode {
+                            let _ = self.store.save_default();
+                        }
+                    }
+                    self.launcher.status_banner = Some((
+                        true,
+                        if on {
+                            "Microphone Passthrough ON — Windows will have access to your local mic."
+                                .to_owned()
+                        } else {
+                            "Microphone Passthrough OFF.".to_owned()
+                        },
+                    ));
                 }
                 LauncherAction::SendWol => {
                     match send_wake_on_lan(&self.launcher.draft.mac_address) {
@@ -1862,6 +2450,7 @@ impl RustopApp {
                     rdp_password: cred_prompt.password,
                     gateway_password: cred_prompt.gateway_password,
                     wireguard_secrets: cred_prompt.wireguard_secrets,
+                    ssh_secrets: cred_prompt.ssh_secrets,
                 },
             );
         } else if cancel {
@@ -1999,12 +2588,18 @@ impl RustopApp {
         let ctx = ui.ctx().clone();
         let active_sid = match self.active_view {
             ActiveView::Session(sid) => Some(sid),
-            ActiveView::Launcher => None,
+            ActiveView::Launcher | ActiveView::Wall => None,
         };
         let mut req_fullscreen = false;
         let mut req_copy_screenshot: Option<Uuid> = None;
         let mut req_save_screenshot: Option<Uuid> = None;
         let mut req_type_clipboard: Option<Uuid> = None;
+        let mut req_toggle_recording: Option<Uuid> = None;
+        let mut req_run_snippet: Option<(Uuid, String)> = None;
+        let mut req_open_snippets = false;
+        let mut req_toggle_mic: Option<Uuid> = None;
+        let mut req_toggle_wall = false;
+        let mut req_hide_to_tray = false;
         let mut req_quick_switch = false;
         let mut req_lock_app = false;
         let mut req_toggle_shield = false;
@@ -2012,6 +2607,8 @@ impl RustopApp {
         let mask_addresses = self.store.mask_addresses;
         let protect_from_capture = self.store.protect_from_capture;
         let lock_configured = self.store.lock.is_actively_configured();
+        let tray_supported = self.tray.is_supported();
+        let snippets_snapshot = self.store.snippets.clone();
 
         egui::Panel::top("rustop_top_bar")
             .exact_size(28.0)
@@ -2026,6 +2623,15 @@ impl RustopApp {
                         .clicked()
                     {
                         self.active_view = ActiveView::Launcher;
+                    }
+                    ui.separator();
+                    let on_wall = self.active_view == ActiveView::Wall;
+                    if ui
+                        .selectable_label(on_wall, RichText::new("Wall").strong().size(12.0))
+                        .on_hover_text("Live Multi-Session Thumbnail Grid (Ctrl+Alt+G)")
+                        .clicked()
+                    {
+                        req_toggle_wall = true;
                     }
 
                     let mut to_close: Option<Uuid> = None;
@@ -2088,6 +2694,44 @@ impl RustopApp {
                                 .clicked()
                             {
                                 self.show_diagnostics = !self.show_diagnostics;
+                            }
+                            if tray_supported
+                                && ui
+                                    .small_button("Tray")
+                                    .on_hover_text(
+                                        "Minimize Rustop to the Windows System Tray (keeps active sessions alive)",
+                                    )
+                                    .clicked()
+                            {
+                                req_hide_to_tray = true;
+                            }
+                            if let Some(secs) = session.recording_elapsed_secs() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!(
+                                                "● REC {:02}:{:02}",
+                                                secs / 60,
+                                                secs % 60
+                                            ))
+                                            .color(Color32::WHITE)
+                                            .strong()
+                                            .size(11.0),
+                                        )
+                                        .fill(Color32::from_rgb(198, 42, 42))
+                                        .small(),
+                                    )
+                                    .on_hover_text("Stop & save clip recording (Ctrl+Alt+R)")
+                                    .clicked()
+                                {
+                                    req_toggle_recording = Some(sid);
+                                }
+                            } else if ui
+                                .small_button("Rec")
+                                .on_hover_text("Record remote desktop clip to GIF (Ctrl+Alt+R)")
+                                .clicked()
+                            {
+                                req_toggle_recording = Some(sid);
                             }
                             if ui
                                 .small_button("Shot")
@@ -2163,6 +2807,27 @@ impl RustopApp {
                                     req_type_clipboard = Some(sid);
                                     ui.close();
                                 }
+                                ui.menu_button("Snippets ▸", |ui| {
+                                    if snippets_snapshot.is_empty() {
+                                        ui.label(RichText::new("No snippets yet").weak().small());
+                                    } else {
+                                        for snip in &snippets_snapshot {
+                                            if ui
+                                                .button(&snip.name)
+                                                .on_hover_text(&snip.body)
+                                                .clicked()
+                                            {
+                                                req_run_snippet = Some((sid, snip.body.clone()));
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button("Manage Snippets...").clicked() {
+                                        req_open_snippets = true;
+                                        ui.close();
+                                    }
+                                });
                                 if ui.button("Copy Screenshot (Ctrl+Alt+S)").clicked() {
                                     req_copy_screenshot = Some(sid);
                                     ui.close();
@@ -2171,8 +2836,31 @@ impl RustopApp {
                                     req_save_screenshot = Some(sid);
                                     ui.close();
                                 }
+                                if ui
+                                    .button(if session.is_recording() {
+                                        "Stop Recording (Ctrl+Alt+R)"
+                                    } else {
+                                        "Record Clip (Ctrl+Alt+R)"
+                                    })
+                                    .clicked()
+                                {
+                                    req_toggle_recording = Some(sid);
+                                    ui.close();
+                                }
+                                if ui.button("Wall View (Ctrl+Alt+G)").clicked() {
+                                    req_toggle_wall = true;
+                                    ui.close();
+                                }
                                 if ui.button("Quick Switch (Ctrl+Alt+K)").clicked() {
                                     req_quick_switch = true;
+                                    ui.close();
+                                }
+                                let mut mic_on = session.profile.local_resources.audio_recording;
+                                if ui
+                                    .checkbox(&mut mic_on, "Microphone Passthrough (reconnects)")
+                                    .clicked()
+                                {
+                                    req_toggle_mic = Some(sid);
                                     ui.close();
                                 }
                                 if lock_configured
@@ -2245,6 +2933,24 @@ impl RustopApp {
         }
         if let Some(sid) = req_type_clipboard {
             self.type_clipboard_for_session(&ctx, sid);
+        }
+        if let Some(sid) = req_toggle_recording {
+            self.toggle_recording_for_session(&ctx, sid);
+        }
+        if let Some((sid, body)) = req_run_snippet {
+            self.run_snippet_for_session(&ctx, sid, &body);
+        }
+        if req_open_snippets {
+            self.show_snippets_modal = true;
+        }
+        if let Some(sid) = req_toggle_mic {
+            self.toggle_microphone_for_session(&ctx, sid);
+        }
+        if req_toggle_wall {
+            self.toggle_wall_view(&ctx);
+        }
+        if req_hide_to_tray {
+            self.hide_to_tray(&ctx);
         }
         if req_quick_switch {
             self.open_quick_switch();
@@ -2383,11 +3089,33 @@ impl RustopApp {
                     ui.label(RichText::new("Shortcuts").strong());
                     ui.label("• Enter: Connect");
                     ui.label("• Ctrl+Alt+K: Quick-Switch Command Palette");
+                    ui.label("• Ctrl+Alt+G: Live Multi-Session Wall View");
                     ui.label("• Ctrl+Alt+V: Paste as Keystrokes (Lock/UAC safe)");
                     ui.label("• Ctrl+Alt+S: Copy Screenshot to Clipboard");
+                    ui.label("• Ctrl+Alt+R: Record / Stop Session Clip (GIF)");
                     ui.label("• Ctrl+Alt+Enter: Toggle Full Screen");
                     ui.label("• Ctrl+Alt+P: Toggle Screen Capture Protection");
                     ui.label("• Ctrl+Alt+L: Lock Rustop");
+
+                    if self.tray.is_supported() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.store.minimize_to_tray,
+                                    "Keep System Tray icon active",
+                                )
+                                .changed()
+                                && !self.public_mode
+                            {
+                                let _ = self.store.save_default();
+                            }
+                            if ui.small_button("Hide to Tray").clicked() {
+                                self.hide_to_tray(ctx);
+                            }
+                        });
+                    }
+
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("CLI: rustop /v:host[:port] /u:user /f /w:W /h:H /admin")
@@ -2395,7 +3123,7 @@ impl RustopApp {
                             .weak(),
                     );
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let lock_label = if self.store.lock.is_actively_configured() {
                             "App Lock: ON..."
                         } else {
@@ -2405,7 +3133,14 @@ impl RustopApp {
                             self.show_lock_settings_modal = true;
                             self.lock_setup_status = None;
                         }
-                        if ui.button("Trusted Certificates...").clicked() {
+                        if ui.button("Encrypted Vault...").clicked() {
+                            self.show_vault_modal = true;
+                            self.vault_status = None;
+                        }
+                        if ui.button("Snippets...").clicked() {
+                            self.show_snippets_modal = true;
+                        }
+                        if ui.button("Trusted Certs...").clicked() {
                             self.show_trusted_certs_modal = true;
                         }
                     });
@@ -2428,6 +3163,285 @@ impl RustopApp {
                 });
             if !open {
                 self.show_help_modal = false;
+            }
+        }
+
+        // Command Snippets & Keystroke Macros Manager Modal
+        if self.show_snippets_modal {
+            let mut open = true;
+            let mut dirty = false;
+            let mut run_body: Option<String> = None;
+            let active_sid = match self.active_view {
+                ActiveView::Session(sid) => Some(sid),
+                _ => None,
+            };
+            egui::Window::new("Command Snippets & Macros")
+                .open(&mut open)
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Tokens: {ENTER}  {TAB}  {ESC}  {WAIT:500}  {WIN+R}  {CTRL+C}  {CTRL+V}  {CTRL+A}  {ALT+F4}",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                    ui.add_space(6.0);
+                    let mut remove_id: Option<Uuid> = None;
+                    egui::ScrollArea::vertical()
+                        .max_height(190.0)
+                        .show(ui, |ui| {
+                            for snip in &self.store.snippets {
+                                Frame::new()
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                    ))
+                                    .corner_radius(4.0)
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&snip.name).strong());
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("Delete").clicked() {
+                                                        remove_id = Some(snip.id);
+                                                    }
+                                                    if active_sid.is_some()
+                                                        && ui.small_button("Run").clicked()
+                                                    {
+                                                        run_body = Some(snip.body.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.monospace(RichText::new(&snip.body).size(11.0));
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    if let Some(id) = remove_id {
+                        self.store.snippets.retain(|s| s.id != id);
+                        dirty = true;
+                    }
+
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Add New Snippet").strong());
+                    egui::Grid::new("snippet_add_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 5.0])
+                        .min_col_width(64.0)
+                        .show(ui, |ui| {
+                            ui.label("Name:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.snippet_edit_name)
+                                    .hint_text("e.g. Flush DNS")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                            ui.label("Macro:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.snippet_edit_body)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text("ipconfig /flushdns{ENTER}")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                            ui.label("Note:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.snippet_edit_desc)
+                                    .hint_text("Optional description")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(6.0);
+                    let can_add = !self.snippet_edit_name.trim().is_empty()
+                        && !self.snippet_edit_body.trim().is_empty();
+                    if ui
+                        .add_enabled(can_add, egui::Button::new("+ Add Snippet"))
+                        .clicked()
+                    {
+                        self.store.snippets.push(CommandSnippet {
+                            id: Uuid::new_v4(),
+                            name: self.snippet_edit_name.trim().to_owned(),
+                            body: self.snippet_edit_body.clone(),
+                            description: self.snippet_edit_desc.trim().to_owned(),
+                        });
+                        self.snippet_edit_name.clear();
+                        self.snippet_edit_body.clear();
+                        self.snippet_edit_desc.clear();
+                        dirty = true;
+                    }
+                });
+            if dirty && !self.public_mode {
+                let _ = self.store.save_default();
+            }
+            if let (Some(sid), Some(body)) = (active_sid, run_body) {
+                self.show_snippets_modal = false;
+                self.run_snippet_for_session(ctx, sid, &body);
+            } else if !open {
+                self.show_snippets_modal = false;
+            }
+        }
+
+        // Encrypted Vault Backup & Transfer Modal (.rustopvault — Argon2id + AES-256-GCM)
+        if self.show_vault_modal {
+            let mut open = true;
+            let mut do_export = false;
+            let mut do_import = false;
+            egui::Window::new("Encrypted Vault Backup (.rustopvault)")
+                .open(&mut open)
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(390.0);
+                    ui.label(
+                        "Export or import all saved profiles, WireGuard tunnels, snippets, and keyring secrets encrypted with Argon2id + AES-256-GCM.",
+                    );
+                    ui.add_space(8.0);
+                    egui::Grid::new("vault_pw_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .min_col_width(96.0)
+                        .show(ui, |ui| {
+                            ui.label("Passphrase:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.vault_passphrase)
+                                    .password(true)
+                                    .hint_text("Min 6 characters")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                            ui.label("Confirm (Export):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.vault_confirm_pass)
+                                    .password(true)
+                                    .hint_text("Re-enter passphrase for export")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut self.vault_include_secrets,
+                        "Include / restore saved passwords, WireGuard keys & SSH keys",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Export .rustopvault...").clicked() {
+                            do_export = true;
+                        }
+                        if ui.button("Import .rustopvault...").clicked() {
+                            do_import = true;
+                        }
+                    });
+                    if let Some((ok, msg)) = &self.vault_status {
+                        ui.add_space(8.0);
+                        let col = if *ok {
+                            Color32::from_rgb(65, 205, 125)
+                        } else {
+                            Color32::from_rgb(235, 95, 95)
+                        };
+                        ui.add(egui::Label::new(RichText::new(msg).color(col).small()).wrap());
+                    }
+                });
+
+            if do_export {
+                if self.vault_passphrase.chars().count() < 6 {
+                    self.vault_status = Some((
+                        false,
+                        "Vault passphrase must be at least 6 characters.".to_owned(),
+                    ));
+                } else if self.vault_passphrase != self.vault_confirm_pass {
+                    self.vault_status =
+                        Some((false, "Passphrase confirmation does not match.".to_owned()));
+                } else if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Rustop Encrypted Vault", &["rustopvault"])
+                    .set_file_name(format!(
+                        "rustop_backup_{}.rustopvault",
+                        chrono::Local::now().format("%Y%m%d")
+                    ))
+                    .save_file()
+                {
+                    match export_vault_file(
+                        &self.store,
+                        &path,
+                        &self.vault_passphrase,
+                        self.vault_include_secrets,
+                    ) {
+                        Ok(payload) => {
+                            self.vault_passphrase.clear();
+                            self.vault_confirm_pass.clear();
+                            self.vault_status = Some((
+                                true,
+                                format!(
+                                    "Encrypted vault exported ({} profiles, {} WireGuard tunnels, {} snippets).",
+                                    payload.profiles.len(),
+                                    payload.wireguard_tunnels.len(),
+                                    payload.snippets.len()
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            self.vault_status = Some((false, format!("Export failed: {err:#}")));
+                        }
+                    }
+                }
+            } else if do_import {
+                if self.vault_passphrase.is_empty() {
+                    self.vault_status = Some((
+                        false,
+                        "Enter the vault's passphrase above before clicking Import.".to_owned(),
+                    ));
+                } else if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Rustop Encrypted Vault", &["rustopvault"])
+                    .pick_file()
+                {
+                    match import_vault_file(
+                        &mut self.store,
+                        &path,
+                        &self.vault_passphrase,
+                        self.vault_include_secrets && !self.public_mode,
+                    ) {
+                        Ok(sum) => {
+                            self.vault_passphrase.clear();
+                            self.vault_confirm_pass.clear();
+                            if !self.public_mode {
+                                let _ = self.store.save_default();
+                                sync_jump_list(&self.store);
+                            }
+                            self.sync_tray_menu();
+                            load_keyring_passwords_into_launcher(&mut self.launcher);
+                            self.vault_status = Some((
+                                true,
+                                format!(
+                                    "Imported {} profile(s), {} tunnel(s), {} snippet(s), and {} keyring secret(s).",
+                                    sum.profiles_merged,
+                                    sum.tunnels_merged,
+                                    sum.snippets_merged,
+                                    sum.secrets_restored
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            self.vault_status = Some((false, format!("Import failed: {err:#}")));
+                        }
+                    }
+                }
+            }
+
+            if !open {
+                self.show_vault_modal = false;
+                self.vault_passphrase.clear();
+                self.vault_confirm_pass.clear();
             }
         }
 
@@ -2920,10 +3934,17 @@ impl RustopApp {
             ConnectProfile(Box<ConnectionProfile>),
             ConnectRecentHost(String),
             NewConnection,
+            ToggleWallView,
             ToggleFullscreen,
             CopyScreenshot(Uuid),
             SaveScreenshot(Uuid),
+            ToggleRecording(Uuid),
             TypeClipboard(Uuid),
+            RunSnippet(Uuid, String),
+            ToggleMicrophone(Uuid),
+            OpenSnippetsManager,
+            OpenVaultModal,
+            HideToTray,
             ToggleCaptureShield,
             ToggleMaskIp,
             LockApp,
@@ -2941,7 +3962,7 @@ impl RustopApp {
         let mask = self.store.mask_addresses;
         let active_sid = match self.active_view {
             ActiveView::Session(sid) => Some(sid),
-            ActiveView::Launcher => None,
+            ActiveView::Launcher | ActiveView::Wall => None,
         };
         let mut entries: Vec<QuickEntry> = Vec::new();
 
@@ -2997,6 +4018,15 @@ impl RustopApp {
             }
             if prof.advanced.wireguard.is_active() {
                 sub_parts.push("WireGuard".to_owned());
+            } else if prof.advanced.ssh_jump.is_active() {
+                sub_parts.push("SSH Jump".to_owned());
+            }
+            if let Some(st) = self.launcher.online_statuses.get(&prof.id) {
+                match st {
+                    OnlineStatus::Online(ms) => sub_parts.push(format!("● {ms}ms")),
+                    OnlineStatus::Offline => sub_parts.push("● offline".to_owned()),
+                    OnlineStatus::Checking => {}
+                }
             }
             let hay = format!(
                 "profile connect {} {} {} {}",
@@ -3037,8 +4067,21 @@ impl RustopApp {
             }
         }
 
-        // 4. Quick commands
+        // 4. Quick commands & Snippets
         if let Some(sid) = active_sid {
+            for snip in &self.store.snippets {
+                entries.push(QuickEntry {
+                    badge: "SNIP",
+                    title: snip.name.clone(),
+                    subtitle: snip.body.clone(),
+                    search_haystack: format!(
+                        "snippet macro run {} {} {}",
+                        snip.name, snip.body, snip.description
+                    )
+                    .to_ascii_lowercase(),
+                    cmd: QuickCmd::RunSnippet(sid, snip.body.clone()),
+                });
+            }
             entries.push(QuickEntry {
                 badge: "ACTION",
                 title: "Type Clipboard as Keystrokes".to_owned(),
@@ -3060,6 +4103,38 @@ impl RustopApp {
                 search_haystack: "save screenshot png file image".to_owned(),
                 cmd: QuickCmd::SaveScreenshot(sid),
             });
+            let rec_active = self
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .is_some_and(ActiveSession::is_recording);
+            entries.push(QuickEntry {
+                badge: "REC",
+                title: if rec_active {
+                    "Stop & Save Session Recording".to_owned()
+                } else {
+                    "Record Session Clip (GIF)".to_owned()
+                },
+                subtitle: "Ctrl+Alt+R — pure-Rust clip recorder".to_owned(),
+                search_haystack: "record clip video gif capture rec".to_owned(),
+                cmd: QuickCmd::ToggleRecording(sid),
+            });
+            let mic_on = self
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .is_some_and(|s| s.profile.local_resources.audio_recording);
+            entries.push(QuickEntry {
+                badge: "AUDIO",
+                title: if mic_on {
+                    "Disable Microphone Passthrough (Reconnect)".to_owned()
+                } else {
+                    "Enable Microphone Passthrough (Reconnect)".to_owned()
+                },
+                subtitle: "MS-RDPEAI local mic into remote Windows".to_owned(),
+                search_haystack: "microphone mic audio voice passthrough record".to_owned(),
+                cmd: QuickCmd::ToggleMicrophone(sid),
+            });
             entries.push(QuickEntry {
                 badge: "ACTION",
                 title: if self.is_fullscreen {
@@ -3072,6 +4147,15 @@ impl RustopApp {
                 cmd: QuickCmd::ToggleFullscreen,
             });
         }
+        if !self.sessions.is_empty() {
+            entries.push(QuickEntry {
+                badge: "VIEW",
+                title: "Live Multi-Session Wall View".to_owned(),
+                subtitle: "Ctrl+Alt+G — watch all open desktops side-by-side".to_owned(),
+                search_haystack: "wall view grid dashboard thumbnails multi monitor".to_owned(),
+                cmd: QuickCmd::ToggleWallView,
+            });
+        }
         entries.push(QuickEntry {
             badge: "ACTION",
             title: "New Connection (Launcher)".to_owned(),
@@ -3079,6 +4163,29 @@ impl RustopApp {
             search_haystack: "new connection launcher connect home".to_owned(),
             cmd: QuickCmd::NewConnection,
         });
+        entries.push(QuickEntry {
+            badge: "TOOLS",
+            title: "Manage Command Snippets & Macros...".to_owned(),
+            subtitle: "Create or edit reusable keystroke commands".to_owned(),
+            search_haystack: "manage snippets macros commands scripts".to_owned(),
+            cmd: QuickCmd::OpenSnippetsManager,
+        });
+        entries.push(QuickEntry {
+            badge: "VAULT",
+            title: "Encrypted Vault Backup / Import (.rustopvault)...".to_owned(),
+            subtitle: "Argon2id + AES-256-GCM transfer & backup".to_owned(),
+            search_haystack: "vault backup export import encrypt sync transfer".to_owned(),
+            cmd: QuickCmd::OpenVaultModal,
+        });
+        if self.tray.is_supported() {
+            entries.push(QuickEntry {
+                badge: "TRAY",
+                title: "Minimize to System Tray".to_owned(),
+                subtitle: "Hide window while keeping sessions alive".to_owned(),
+                search_haystack: "tray hide background minimize keep alive".to_owned(),
+                cmd: QuickCmd::HideToTray,
+            });
+        }
         entries.push(QuickEntry {
             badge: "PRIVACY",
             title: if self.store.protect_from_capture {
@@ -3294,14 +4401,7 @@ impl RustopApp {
                     if self.is_fullscreen {
                         self.exit_fullscreen_to_windowed(ctx, None);
                     }
-                    self.initiate_connect(
-                        ctx,
-                        prof,
-                        creds.rdp_password,
-                        creds.gateway_password,
-                        creds.wireguard_secrets,
-                        None,
-                    );
+                    self.initiate_connect(ctx, prof, creds, None);
                 }
                 QuickCmd::ConnectRecentHost(host) => {
                     let mut prof = ConnectionProfile::default();
@@ -3311,14 +4411,7 @@ impl RustopApp {
                     if self.is_fullscreen {
                         self.exit_fullscreen_to_windowed(ctx, None);
                     }
-                    self.initiate_connect(
-                        ctx,
-                        prof,
-                        String::new(),
-                        String::new(),
-                        WireGuardSecrets::default(),
-                        None,
-                    );
+                    self.initiate_connect(ctx, prof, SessionCredentials::default(), None);
                 }
                 QuickCmd::NewConnection => {
                     self.active_view = ActiveView::Launcher;
@@ -3326,6 +4419,7 @@ impl RustopApp {
                         self.exit_fullscreen_to_windowed(ctx, None);
                     }
                 }
+                QuickCmd::ToggleWallView => self.toggle_wall_view(ctx),
                 QuickCmd::ToggleFullscreen => {
                     if self.is_fullscreen {
                         self.exit_fullscreen_to_windowed(ctx, None);
@@ -3345,7 +4439,16 @@ impl RustopApp {
                 }
                 QuickCmd::CopyScreenshot(sid) => self.copy_screenshot_for_session(ctx, sid),
                 QuickCmd::SaveScreenshot(sid) => self.save_screenshot_for_session(sid),
+                QuickCmd::ToggleRecording(sid) => self.toggle_recording_for_session(ctx, sid),
                 QuickCmd::TypeClipboard(sid) => self.type_clipboard_for_session(ctx, sid),
+                QuickCmd::RunSnippet(sid, body) => self.run_snippet_for_session(ctx, sid, &body),
+                QuickCmd::ToggleMicrophone(sid) => self.toggle_microphone_for_session(ctx, sid),
+                QuickCmd::OpenSnippetsManager => self.show_snippets_modal = true,
+                QuickCmd::OpenVaultModal => {
+                    self.show_vault_modal = true;
+                    self.vault_status = None;
+                }
+                QuickCmd::HideToTray => self.hide_to_tray(ctx),
                 QuickCmd::ToggleCaptureShield => self.toggle_capture_protection(ctx),
                 QuickCmd::ToggleMaskIp => self.toggle_mask_addresses(ctx),
                 QuickCmd::LockApp => self.trigger_lock(ctx, false),
@@ -3365,6 +4468,33 @@ impl eframe::App for RustopApp {
         // Keep OS-level Screen Capture Shield and redacted window title synced
         self.sync_capture_protection();
         self.sync_window_title(&ctx);
+
+        // Drain native System Tray actions (Show / Quick Connect / Lock / Quit)
+        for tray_act in self.tray.drain_actions() {
+            match tray_act {
+                TrayAction::ShowWindow => self.restore_from_tray(&ctx),
+                TrayAction::QuickConnect(pid) => {
+                    self.restore_from_tray(&ctx);
+                    if !self.app_locked
+                        && let Some(prof) =
+                            self.store.profiles.iter().find(|p| p.id == pid).cloned()
+                    {
+                        let creds = self.credentials_for_profile(&prof);
+                        self.launcher.draft = prof.clone();
+                        self.active_view = ActiveView::Launcher;
+                        self.initiate_connect(&ctx, prof, creds, None);
+                    }
+                }
+                TrayAction::LockApp => {
+                    self.trigger_lock(&ctx, false);
+                    self.restore_from_tray(&ctx);
+                }
+                TrayAction::Quit => {
+                    self.restore_from_tray(&ctx);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
 
         // Drain async Windows Hello availability & verification results
         while let Ok(avail) = self.hello_avail_rx.try_recv() {
@@ -3426,7 +4556,7 @@ impl eframe::App for RustopApp {
                         .lock()
                         .is_ok_and(|st| st.state == SessionState::Connected)
             }),
-            ActiveView::Launcher => false,
+            ActiveView::Launcher | ActiveView::Wall => false,
         };
         if !active_session_connected {
             if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::P)) {
@@ -3438,6 +4568,9 @@ impl eframe::App for RustopApp {
                 } else {
                     self.open_quick_switch();
                 }
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::G)) {
+                self.toggle_wall_view(&ctx);
             }
             if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::L))
                 && self.store.lock.is_actively_configured()
@@ -3454,6 +4587,38 @@ impl eframe::App for RustopApp {
         }
         while let Ok(res) = self.wg_test_rx.try_recv() {
             self.launcher.wg_test_status = Some(res);
+        }
+        while let Ok(res) = self.ssh_test_rx.try_recv() {
+            self.launcher.ssh_test_status = Some(res);
+        }
+        while let Ok(upd) = self.probe_rx.try_recv() {
+            self.launcher
+                .online_statuses
+                .insert(upd.profile_id, upd.status);
+        }
+        while let Ok(ready) = self.reboot_rx.try_recv() {
+            self.reboot_watch = None;
+            let title = if self.store.mask_addresses {
+                "Protected Host".to_owned()
+            } else {
+                ready.profile.display_title()
+            };
+            self.show_toast(
+                &ctx,
+                true,
+                format!(
+                    "'{title}' is back online ({} ms) — reconnecting!",
+                    ready.rtt_ms
+                ),
+            );
+            if let Some(sid) = ready.session_id
+                && self.sessions.iter().any(|s| s.id == sid)
+            {
+                self.reconnect_session_in_place(&ctx, sid, 0, true);
+            } else {
+                let creds = self.credentials_for_profile(&ready.profile);
+                self.initiate_connect(&ctx, ready.profile, creds, None);
+            }
         }
 
         // Drag-and-drop WireGuard `.conf` (or `.rdp`) files directly onto the Launcher window!
@@ -3513,13 +4678,44 @@ impl eframe::App for RustopApp {
         if self.startup_auto_connect {
             self.startup_auto_connect = false;
             let profile = self.launcher.draft.clone();
-            let pw = self.launcher.password_input.clone();
-            let gw_pw = self.launcher.gateway_password_input.clone();
-            let wg_sec = self.launcher.wg_secrets.clone();
-            self.initiate_connect(&ctx, profile, pw, gw_pw, wg_sec, None);
+            let creds = self.credentials_for_profile(&profile);
+            self.initiate_connect(&ctx, profile, creds, None);
         }
 
         self.render_top_tab_bar(ui);
+
+        // Live Reboot Watchdog status bar when watching from Launcher
+        if matches!(self.active_view, ActiveView::Launcher)
+            && let Some(watch) = &self.reboot_watch
+            && watch.session_id.is_none()
+        {
+            let label = watch.target_label.clone();
+            let secs = watch.elapsed_secs();
+            let mut cancel_watch = false;
+            ctx.request_repaint_after(Duration::from_millis(500));
+            egui::Panel::bottom("rustop_reboot_watch_bar")
+                .exact_size(30.0)
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!(
+                                "Waiting for '{label}' to come online... ({secs}s)"
+                            ))
+                            .color(Color32::from_rgb(75, 210, 135))
+                            .size(12.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Cancel").clicked() {
+                                cancel_watch = true;
+                            }
+                        });
+                    });
+                });
+            if cancel_watch && let Some(w) = self.reboot_watch.take() {
+                w.cancel();
+            }
+        }
 
         match self.active_view {
             ActiveView::Launcher => {
@@ -3540,13 +4736,44 @@ impl eframe::App for RustopApp {
                     self.handle_launcher_actions(&ctx, actions);
                 }
             }
+            ActiveView::Wall => {
+                self.kbd_hook.set_mode(HookCaptureMode::Off);
+                let _ = self.kbd_hook.drain_events();
+                let wall_actions =
+                    show_wall_view(ui, &mut self.sessions, self.store.mask_addresses);
+                for wa in wall_actions {
+                    match wa {
+                        WallAction::OpenSession(sid) => {
+                            self.active_view = ActiveView::Session(sid);
+                            self.sync_window_title(&ctx);
+                        }
+                        WallAction::ReconnectSession(sid) => {
+                            self.reconnect_session_in_place(&ctx, sid, 0, true);
+                        }
+                        WallAction::CloseSession(sid) => {
+                            self.close_session(&ctx, sid);
+                        }
+                        WallAction::NewConnection => {
+                            self.active_view = ActiveView::Launcher;
+                            self.sync_window_title(&ctx);
+                        }
+                    }
+                }
+            }
             ActiveView::Session(sid) => {
                 let mut viewer_actions = Vec::new();
                 let current_toast = self.active_toast();
                 let lock_configured = self.store.lock.is_actively_configured();
+                let reboot_watch_secs = self
+                    .reboot_watch
+                    .as_ref()
+                    .filter(|w| w.session_id == Some(sid))
+                    .map(RebootWatchdog::elapsed_secs);
                 if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
                     let modal_active = self.show_help_modal
                         || self.show_lock_settings_modal
+                        || self.show_snippets_modal
+                        || self.show_vault_modal
                         || self.show_trusted_certs_modal
                         || self.show_clear_data_confirm
                         || self.show_quick_switch;
@@ -3562,6 +4789,8 @@ impl eframe::App for RustopApp {
                         self.store.protect_from_capture,
                         self.store.mask_addresses,
                         lock_configured,
+                        &self.store.snippets,
+                        reboot_watch_secs,
                         current_toast.as_ref().map(|(ok, m)| (*ok, m.as_str())),
                         modal_active,
                         &self.kbd_hook,
@@ -3577,7 +4806,11 @@ impl eframe::App for RustopApp {
                 for act in viewer_actions {
                     match act {
                         ViewerAction::Minimize => {
-                            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                            if self.store.minimize_to_tray && self.tray.is_supported() {
+                                self.hide_to_tray(&ctx);
+                            } else {
+                                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                            }
                         }
                         ViewerAction::ToggleFullscreen => {
                             if self.is_fullscreen {
@@ -3609,15 +4842,44 @@ impl eframe::App for RustopApp {
                             self.toggle_mask_addresses(&ctx);
                         }
                         ViewerAction::Disconnect => {
+                            if self
+                                .reboot_watch
+                                .as_ref()
+                                .is_some_and(|w| w.session_id == Some(sid))
+                                && let Some(w) = self.reboot_watch.take()
+                            {
+                                w.cancel();
+                            }
                             self.close_session(&ctx, sid);
                         }
                         ViewerAction::Reconnect => {
+                            if self
+                                .reboot_watch
+                                .as_ref()
+                                .is_some_and(|w| w.session_id == Some(sid))
+                                && let Some(w) = self.reboot_watch.take()
+                            {
+                                w.cancel();
+                            }
                             self.reconnect_session_in_place(&ctx, sid, 0, true);
                         }
                         ViewerAction::CancelAutoReconnect => {
                             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
                                 session.auto_reconnect_next_at = None;
                                 session.auto_reconnect_cancelled = true;
+                            }
+                        }
+                        ViewerAction::WaitForReboot => {
+                            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                                session.auto_reconnect_next_at = None;
+                                session.auto_reconnect_cancelled = true;
+                                let prof = session.profile.clone();
+                                self.start_reboot_watch(&ctx, Some(sid), prof);
+                            }
+                        }
+                        ViewerAction::CancelRebootWatch => {
+                            if let Some(w) = self.reboot_watch.take() {
+                                w.cancel();
                             }
                         }
                         ViewerAction::BackToLauncher => {
@@ -3637,6 +4899,21 @@ impl eframe::App for RustopApp {
                         }
                         ViewerAction::OpenQuickSwitch => {
                             self.open_quick_switch();
+                        }
+                        ViewerAction::ToggleWallView => {
+                            self.toggle_wall_view(&ctx);
+                        }
+                        ViewerAction::ToggleRecording => {
+                            self.toggle_recording_for_session(&ctx, sid);
+                        }
+                        ViewerAction::RunSnippet(body) => {
+                            self.run_snippet_for_session(&ctx, sid, &body);
+                        }
+                        ViewerAction::OpenSnippetsManager => {
+                            self.show_snippets_modal = true;
+                        }
+                        ViewerAction::ToggleMicrophone => {
+                            self.toggle_microphone_for_session(&ctx, sid);
                         }
                         ViewerAction::LockApp => {
                             self.trigger_lock(&ctx, false);
@@ -3715,15 +4992,33 @@ fn load_keyring_passwords_into_launcher(launcher: &mut LauncherState) {
     } else {
         launcher.gateway_password_input.clear();
     }
-    if let Some(wg_priv) = CredentialStore::get_wg_private_key(launcher.draft.id) {
+    if let Some(wg_priv) = launcher
+        .draft
+        .advanced
+        .wireguard
+        .saved_tunnel_id
+        .and_then(CredentialStore::get_wg_tunnel_private_key)
+        .or_else(|| CredentialStore::get_wg_private_key(launcher.draft.id))
+    {
         launcher.wg_secrets.private_key = wg_priv;
-        launcher.wg_secrets.preshared_key =
-            CredentialStore::get_wg_preshared_key(launcher.draft.id).unwrap_or_default();
+        launcher.wg_secrets.preshared_key = launcher
+            .draft
+            .advanced
+            .wireguard
+            .saved_tunnel_id
+            .and_then(CredentialStore::get_wg_tunnel_preshared_key)
+            .or_else(|| CredentialStore::get_wg_preshared_key(launcher.draft.id))
+            .unwrap_or_default();
         launcher.wg_key_loaded_from_keyring = true;
     } else {
         launcher.wg_secrets = WireGuardSecrets::default();
         launcher.wg_key_loaded_from_keyring = false;
     }
+    launcher.ssh_secrets = SshJumpSecrets {
+        password: CredentialStore::get_ssh_password(launcher.draft.id).unwrap_or_default(),
+        key_passphrase: CredentialStore::get_ssh_key_passphrase(launcher.draft.id)
+            .unwrap_or_default(),
+    };
 }
 
 fn apply_theme(ctx: &egui::Context, pref: ThemePreference) {
