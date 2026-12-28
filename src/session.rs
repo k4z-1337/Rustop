@@ -478,7 +478,7 @@ pub fn build_ironrdp_config_with_connect_override(
         let mic_enabled = profile.local_resources.audio_recording;
         let in_dev = profile.local_resources.audio_input_device.trim();
         let out_dev = profile.local_resources.audio_output_device.trim();
-        let multi_endpoints = profile.local_resources.redirect_multiple_audio_devices
+        let multi_endpoints = profile.local_resources.experimental_multi_audio_endpoints
             && (playback_here || mic_enabled);
 
         builder = builder
@@ -1899,6 +1899,31 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sound")]
+    #[test]
+    fn audio_capture_sets_standard_ms_rdpeai_without_experimental_multi_endpoints_by_default() {
+        let mut profile = ConnectionProfile::default();
+        profile.general.computer = "192.0.2.10".to_owned();
+        profile.general.username = "Administrator".to_owned();
+        profile.local_resources.audio_recording = true;
+        assert!(!profile.local_resources.experimental_multi_audio_endpoints);
+
+        let cfg = build_ironrdp_config(
+            &profile,
+            &SessionCredentials::default(),
+            Uuid::new_v4(),
+            Arc::new(Mutex::new(TrustedCertStore::default())),
+            None,
+            None,
+        )
+        .expect("build ironrdp config");
+
+        assert!(cfg.channels().audio_capture);
+        assert!(cfg.connector().enable_audio_capture);
+        assert!(!cfg.channels().audio_endpoints.enabled);
+        assert!(!cfg.connector().redirect_multiple_audio_devices);
+    }
 
     #[test]
     fn builds_valid_cf_hdrop_utf16le_payload() {

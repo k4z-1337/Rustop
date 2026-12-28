@@ -1362,9 +1362,27 @@ impl LauncherState {
             }
 
             ui.checkbox(
-                &mut self.draft.local_resources.redirect_multiple_audio_devices,
-                "Expose real audio device names (Windows 11 / Multi-Device Audio)",
+                &mut self
+                    .draft
+                    .local_resources
+                    .experimental_multi_audio_endpoints,
+                "Multi-device audio endpoints (experimental AVD / Windows App mode)",
+            )
+            .on_hover_text(
+                "Leave OFF for classic mstsc.exe 'Remote Audio' microphone compatibility on Windows 10/11 & Windows Server.",
             );
+            if self.draft.local_resources.audio_recording {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Tip: On Windows Server (2019/2022/2025), microphone redirection is blocked by default until 'Allow audio recording redirection' (fDisableAudioCapture = 0) is enabled on the remote server.",
+                        )
+                        .weak()
+                        .size(10.5),
+                    )
+                    .wrap(),
+                );
+            }
         });
 
         ui.add_space(8.0);

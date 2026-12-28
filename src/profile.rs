@@ -577,8 +577,9 @@ pub struct LocalResourcesSettings {
     pub audio_input_device: String,
     /// Optional local speaker/output device name/ID (`""` = follow system default speaker).
     pub audio_output_device: String,
-    /// Advertise multi-device audio endpoints (`RDPAUDIO`) so Windows 11 / Server 2025 sees real device names.
-    pub redirect_multiple_audio_devices: bool,
+    /// Opt-in experimental Windows App / AVD multi-device audio endpoints (`RDPAUDIO`, flag `0x04000000`).
+    /// Off by default to match classic `mstsc.exe` standard `MS-RDPEAI` (`Remote Audio` mic).
+    pub experimental_multi_audio_endpoints: bool,
     pub keyboard_hook: KeyboardHookMode,
     pub redirect_clipboard: bool,
     pub redirect_printers: bool,
@@ -598,7 +599,7 @@ impl Default for LocalResourcesSettings {
             audio_recording: true,
             audio_input_device: String::new(),
             audio_output_device: String::new(),
-            redirect_multiple_audio_devices: true,
+            experimental_multi_audio_endpoints: false,
             keyboard_hook: KeyboardHookMode::OnlyWhenFullscreen,
             redirect_clipboard: true,
             redirect_printers: false,
